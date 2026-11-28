@@ -32,6 +32,7 @@
   }
 
   function showLogin(text = '', kind = '') {
+    resetEquation();
     invalidateDiagnostics();
     state.csrf = '';
     state.authenticated = false;
@@ -76,6 +77,7 @@
   }
 
   async function loadAuthenticated(csrf) {
+    resetEquation();
     invalidateDiagnostics();
     if (typeof csrf !== 'string' || !csrf) throw new Error('服务器未返回安全令牌，请重新登录。');
     state.csrf = csrf;
@@ -134,6 +136,7 @@
     if (state.saving || state.watchSaving || state.extremeSaving || state.binanceCatalogSaving || state.loggingOut) return;
     if ((state.dirty || hasIndependentDrafts()) && !window.confirm('退出登录将放弃所有未保存的更改，包括新填写的凭据。继续退出吗？')) return;
     state.loggingOut = true;
+    invalidateEquation();
     invalidateSpotDirectory();
     window.clearTimeout(state.statusTimer);
     updateFormState();
@@ -156,7 +159,7 @@
     } finally {
       state.loggingOut = false;
       $('#logout-button').disabled = false;
-      if (state.authenticated) { updateFormState(); refreshStatus(); }
+      if (state.authenticated) { updateFormState(); refreshStatus(); syncEquationVisibility(); }
     }
   });
   window.addEventListener('beforeunload', event => {
@@ -165,6 +168,8 @@
     event.returnValue = '';
   });
   document.addEventListener('visibilitychange', () => {
+    invalidateEquation();
+    syncEquationVisibility();
     invalidateDiagnostics();
     window.clearTimeout(state.statusTimer);
     markStockRankLastRead();
@@ -172,6 +177,7 @@
     else if (state.authenticated) refreshStatus();
   });
   window.addEventListener('pagehide', () => {
+    invalidateEquation();
     invalidateDiagnostics();
     window.clearTimeout(state.statusTimer);
     markStockRankLastRead();

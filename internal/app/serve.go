@@ -17,10 +17,29 @@ import (
 
 	"marketwatch/internal/config"
 	"marketwatch/internal/diagnostics"
+	"marketwatch/internal/equation"
 	"marketwatch/internal/extreme"
 	watchruntime "marketwatch/internal/runtime"
 	"marketwatch/internal/webpanel"
 )
+
+func startEquationCollector(ctx context.Context, statePath string, logger *slog.Logger) (func(context.Context, string, string, int) (any, error), func()) {
+	service, err := equation.New(statePath + ".equation.db")
+	if err != nil {
+		logger.Warn("方程式异动初始化失败，原监控继续运行")
+		return func(context.Context, string, string, int) (any, error) { return equation.Unavailable(), nil }, func() {}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := service.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Warn("方程式异动采集已降级，原监控继续运行")
+		}
+	}()
+	return func(ctx context.Context, ch, before string, limit int) (any, error) {
+		return service.Snapshot(ctx, ch, before, limit)
+	}, func() { _ = service.Close(); <-done }
+}
 
 func newDiagnosticsReader(configPath string) func(context.Context, config.Config) diagnostics.Snapshot {
 	// The Telegram worker belongs to this installed project, not a configurable HTTP target.
@@ -77,13 +96,20 @@ func serveWebWithSpotDirectory(ctx context.Context, cfg config.Config, secrets m
 	// Validate the panel and acquire its listener before taking the database lock.
 	// These callbacks are reachable only after controller.New succeeds and Serve starts.
 	var controller *watchruntime.Controller
+	var equationEvents func(context.Context, string, string, int) (any, error)
 	panel, err := webpanel.NewSetupRouter(webpanel.SetupOptions{AuthPath: authPath, SetupPath: setupPath, TrustLoopbackProxy: behindProxy, Factory: func(auth webpanel.Auth) (http.Handler, error) {
 		return webpanel.New(webpanel.Options{Config: cfg, StatePath: statePath, Auth: auth, Secrets: secrets, TrustLoopbackProxy: behindProxy,
 			Apply: func(next config.Config, values map[string]string, commit func() error) error {
 				return controller.Apply(next, values, commit)
 			},
-			Status:       func() any { return controller.Status() },
-			Diagnostics:  newDiagnosticsReader(configPath),
+			Status:      func() any { return controller.Status() },
+			Diagnostics: newDiagnosticsReader(configPath),
+			EquationEvents: func(ctx context.Context, ch, before string, limit int) (any, error) {
+				if equationEvents == nil {
+					return equation.Unavailable(), nil
+				}
+				return equationEvents(ctx, ch, before, limit)
+			},
 			StockSymbols: func(q string, offset, limit int) any { return controller.StockSymbols(q, offset, limit) },
 			SpotSymbols:  func(q string, offset, limit int) any { return controller.SpotSymbols(q, offset, limit) },
 		})
@@ -119,6 +145,9 @@ func serveWebWithSpotDirectory(ctx context.Context, cfg config.Config, secrets m
 			return 1
 		}
 	}
+	equationCallback, closeEquation := startEquationCollector(workerCtx, statePath, logger)
+	equationEvents = equationCallback
+	defer closeEquation()
 	server := &http.Server{Handler: panel, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(io.Discard, "", 0), TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}}}
 	controllerDone := make(chan error, 1)
 	serverDone := make(chan error, 1)

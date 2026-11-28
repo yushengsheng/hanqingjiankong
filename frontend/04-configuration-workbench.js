@@ -12,6 +12,7 @@
       else invalidateDiagnostics();
     });
     state.tab = 'monitor';
+    mountEquation();
     state.market = 'binance';
     invalidateRuntimeStatus();
     state.stockExtremeStatus = null;
@@ -1451,9 +1452,9 @@
 
   function updateView() {
     document.querySelectorAll('[data-tab]').forEach(button => button.setAttribute('aria-selected', String(state.tab === button.dataset.tab)));
-    for (const tab of ['monitor', 'strategies', 'connections', 'extreme']) $(`#${tab}-panel`).hidden = state.tab !== tab;
+    for (const tab of ['monitor', 'strategies', 'connections', 'extreme', 'equation']) $(`#${tab}-panel`).hidden = state.tab !== tab;
     document.querySelectorAll('[data-market-switch]').forEach(button => button.setAttribute('aria-pressed', String(state.market === button.dataset.marketSwitch)));
-    $('#market-switch').hidden = state.tab === 'connections' || state.tab === 'extreme' || (state.modern && state.tab === 'strategies');
+    $('#market-switch').hidden = state.tab === 'connections' || state.tab === 'extreme' || state.tab === 'equation' || (state.modern && state.tab === 'strategies');
     if ($('#named-webhooks')) $('#named-webhooks').hidden = !state.modern || state.tab !== 'connections';
     for (const market of markets) $(`#${market}-section`).hidden = state.modern || state.tab !== 'strategies' || state.market !== market;
     if ($('#templates-section')) $('#templates-section').hidden = !state.modern || state.tab !== 'strategies';
@@ -1464,14 +1465,16 @@
       showConnectionEditor('#binance-catalog-toggle', false);
     }
     $('#credentials-section').hidden = state.modern || state.tab !== 'connections';
-    $('#equity-source-badge').hidden = state.tab === 'connections' || state.tab === 'strategies' || state.tab === 'extreme' || state.market !== 'alpaca' || !state.baseline;
-    $('#market-source-hint').hidden = state.tab === 'connections' || state.tab === 'strategies' || state.tab === 'extreme';
+    $('#equity-source-badge').hidden = state.tab === 'connections' || state.tab === 'strategies' || state.tab === 'extreme' || state.tab === 'equation' || state.market !== 'alpaca' || !state.baseline;
+    $('#market-source-hint').hidden = state.tab === 'connections' || state.tab === 'strategies' || state.tab === 'extreme' || state.tab === 'equation';
     $('#market-source-hint').textContent = state.market === 'binance' ? '数字货币：币安现货成交行情，与股票/ETF USDT 永续合约不同。' : equityStocks() ? '美股：币安股票公开流，USD 买卖报价中间价（非最新成交价）；非永续、非 bStocks 代币。无需券商凭据。' : equityFutures() ? '股票/ETF：币安 USDT 永续合约实际成交价，非美股现货；可能全天交易，与现货有价差。' : '美股：Alpaca 数据凭据用于警报；无凭据时公开参考可能延迟，不用于警报。';
-    $('#stock-history-note').hidden = !equityStocks() || state.market !== 'alpaca' || state.tab === 'connections' || state.tab === 'strategies' || state.tab === 'extreme';
-    if ($('.save-bar')) $('.save-bar').hidden = state.tab === 'extreme' || (!state.dirty && !hasIndependentDrafts(false) && !state.saving && !state.conflict);
-    $('.page-heading h1').textContent = { monitor: '自选观察', strategies: state.modern ? '警报模板' : '警报策略', connections: '连接设置', extreme: '极端监控' }[state.tab] || '自选观察';
-    $('.page-heading .muted').textContent = { monitor: '添加或移除观察即时保存；逐标的警报与通知目标独立保存。', strategies: '把常用条件存为模板，再应用到具体标的。', connections: '通知目标与运行方式集中管理，凭据只写入、不回显。', extreme: '币安数字货币与美股独立监控，静音不影响后台扫描。' }[state.tab];
+    $('#stock-history-note').hidden = !equityStocks() || state.market !== 'alpaca' || state.tab === 'connections' || state.tab === 'strategies' || state.tab === 'extreme' || state.tab === 'equation';
+    if ($('.save-bar')) $('.save-bar').hidden = state.tab === 'extreme' || state.tab === 'equation' || (!state.dirty && !hasIndependentDrafts(false) && !state.saving && !state.conflict);
+    $('.page-heading h1').textContent = { monitor: '自选观察', strategies: state.modern ? '警报模板' : '警报策略', connections: '连接设置', extreme: '极端监控', equation: '方程式异动' }[state.tab] || '自选观察';
+    $('.page-heading .muted').textContent = { monitor: '添加或移除观察即时保存；逐标的警报与通知目标独立保存。', strategies: '把常用条件存为模板，再应用到具体标的。', connections: '通知目标与运行方式集中管理，凭据只写入、不回显。', extreme: '币安数字货币与美股独立监控，静音不影响后台扫描。', equation: '独立事件源，只读展示；不发送通知，不修改已有监控。' }[state.tab];
     $('#settings-form').classList.toggle('extreme-view', state.tab === 'extreme');
+    for (const selector of ['#settings-form', '#runtime-diagnostics', '#results-section', '#alert-history-section']) $(selector).hidden = state.tab === 'equation';
+    syncEquationVisibility();
     renderWatchTable();
     if (state.tab === 'strategies') renderTemplates();
     if (state.tab === 'extreme') {

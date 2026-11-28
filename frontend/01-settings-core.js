@@ -179,7 +179,7 @@
     $('#webhook-url').disabled = $('#clear-webhook').checked || !baseline || state.saving || state.watchSaving || state.extremeSaving || state.loggingOut || state.loading;
     $('#webhook-headers').disabled = $('#webhook-url').disabled;
     $('#alpaca-key').disabled = $('#alpaca-secret').disabled = publicEquity() || !baseline || state.saving || state.watchSaving || state.extremeSaving || state.loggingOut || state.loading;
-    $('.save-bar').hidden = state.tab === 'extreme' || (!state.dirty && !hasIndependentDrafts(false) && !state.saving && !state.conflict);
+    $('.save-bar').hidden = state.tab === 'extreme' || state.tab === 'equation' || (!state.dirty && !hasIndependentDrafts(false) && !state.saving && !state.conflict);
     for (const market of markets) {
       $(`#${market}-strategy-count`).closest('span').hidden = true;
       $(`#${market}-condition-count`).closest('span').hidden = true;
@@ -637,7 +637,7 @@
 
   async function saveSettings(event) {
     event.preventDefault();
-    if (state.tab === 'extreme' || !state.baseline || !state.dirty || state.saving || state.watchSaving || state.extremeSaving || state.loading || state.loggingOut || state.conflict) return;
+    if (state.tab === 'extreme' || state.tab === 'equation' || !state.baseline || !state.dirty || state.saving || state.watchSaving || state.extremeSaving || state.loading || state.loggingOut || state.conflict) return;
     for (const input of document.querySelectorAll('#settings-form input, #settings-form textarea, #settings-form select')) { input.setCustomValidity(''); input.removeAttribute('aria-invalid'); }
     if (!validateForm()) return;
     const secrets = secretPayload();

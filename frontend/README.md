@@ -28,11 +28,18 @@ NODE_PATH="$HOME/.cache/market-watch-qa/node_modules" node --test tests/frontend
 | `03-diagnostics.js` | 只读诊断请求代际、队列与市场卡片、资格/新鲜度展示 | 1728–1872 |
 | `04-configuration-workbench.js` | 配置挂载与事件、观察池、模板、逐标的警报、通知端点、页签与草稿 | 1873–3307 |
 | `05-catalog-settings.js` | 币安股票目录凭据编辑、独立 revision、读回与失效边界 | 3308–3459 |
+| `05-equation-events.js` | 方程式异动只读页签、频道/稳定游标分页、可见性/会话代际、来源与事件语义 | v0.9.1 新增 |
 | `06-session-bootstrap.js` | API 请求、安全/会话、登录退出、页面生命周期与启动事件、closure 结束 | 3460–3648 |
 
 这是**渐进职责分离，不是依赖隔离**：片段不是可独立加载/语法检查的运行时模块。第一个打开 IIFE，最后一个关闭；全部共享原来的词法作用域，保留声明和事件顺序，既有跨职责调用不改变。不要给片段各包一层 closure 或改成 ES modules。语法检查仅针对最终 `assets/app.js`。HTML/CSS、CSP、资源 URL、缓存/路由策略均不变，运行时仍只下载原来的单文件。
 
 纯搬移先与相邻 v0.8.11 基线逐字节核对：235056 bytes / 3648 lines，SHA-256 `7c2a623f647c942a86d6c7d50685fc1370b70554c9f7a6ea716cf6d2f5279595`。证据为 release 目录的 `gates-iteration/frontend-split-byte-proof.json`。此后才增加 source note 与下面两处定向行为变更，因此最终产物不应再与旧基线字节相同；它必须与当前输入拼接完全相同。
+
+## 方程式异动只读页签（v0.9.1）
+
+`GET /api/equation-events` 仅读取独立事件库，页面不触发上游、配置写入或通知。全部与三个频道各自分页；最新页仅在当前页签且页面可见时每 5 秒读取。历史分页保留游标快照并暂停自动刷新，上一页使用同一浏览快照，回到首页显式刷新后重建后续分页边界。切换频道、页签、可见性及会话会中止请求并提升代际；旧成功或旧 401 均不得作用于新页面。错误保留上次读取并明确“非当前状态”。原文只走 `textContent`；来源链接只允许与事件编号一致的 `https://eqn.news/monitor/<no>`。缺结构字段保持未知；day 为较昨收，其余仅有已知 window 才标窗口。
+
+合成验收：`NODE_PATH="$HOME/.cache/market-watch-qa/node_modules" npm --prefix tests/frontend run test:equation`。真实 Chromium 固定非北京时间时区，检查 320/768/1440px、200% 字体、稳定分页/过滤/错误恢复与隐藏页签不轮询；请求层拒绝外部请求、WebSocket 和任何 POST，不读取生产配置或通知存储。
 
 ## Panel status 合约
 

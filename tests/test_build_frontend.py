@@ -59,6 +59,18 @@ class FrontendBuildTests(unittest.TestCase):
         self.assertIn(b"// source-only edit\r\n", bundle.read_bytes())
         self.assertEqual(self.run_build(root, "--check").returncode, 0)
 
+    def test_equation_fragment_is_a_required_fixed_input(self):
+        root, bundle = self.copy_tree()
+        source = root / "frontend/05-equation-events.js"
+        original = bundle.read_bytes()
+        source.write_bytes(source.read_bytes() + b"\n// equation-source-change\r\n")
+        self.assertEqual(self.run_build(root, "--check").returncode, 1)
+        self.assertEqual(bundle.read_bytes(), original)
+        self.assertEqual(self.run_build(root).returncode, 0)
+        self.assertIn(b"// equation-source-change\r\n", bundle.read_bytes())
+        source.unlink()
+        self.assertEqual(self.run_build(root, "--check").returncode, 1)
+
     def test_missing_input_and_output_fail_without_rewriting(self):
         root, bundle = self.copy_tree()
         original = bundle.read_bytes()

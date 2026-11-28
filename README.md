@@ -2,7 +2,7 @@
 
 轻量行情观察与告警服务：Go 后端、SQLite 存储、中文网页，以及独立 Telegram 通知脚本。
 
-当前安装器版本：**v0.9.0**。不包含生产配置或运行数据。完整新手教程见 **[一键安装使用指南](docs/一键安装使用指南.md)**，版本与构建记录见 [docs/VERSION.md](docs/VERSION.md)。
+当前版本：**v0.9.1**（新增方程式异动采集与展示，不发送该来源通知）。不包含生产配置或运行数据。完整新手教程见 **[一键安装使用指南](docs/一键安装使用指南.md)**，版本与构建记录见 [docs/VERSION.md](docs/VERSION.md)。
 
 ## Linux 一行安装、升级、卸载
 
@@ -37,6 +37,7 @@ bash -c 'f=$(mktemp) && trap "rm -f \"$f\"" EXIT && curl -fsSL https://raw.githu
 - **目录与参考价**：美股目录的实时买一、限速查询快照及历史价格；自选缺少实时报价时可显示目录参考价。
 - **通知**：普通警报按配置使用 Webhook／Telegram；极端通知使用 Telegram。目标级限流、未知结果防重放与持续异常提示。
 - **安全配置**：登录、CSRF、同源检查、只写凭据、保存后读回；页面绝对时间显示北京时间。
+- **方程式异动**：独立采集短时价格异动、数字货币重大行情、美股重大行情；原文与事件详情、北京时间、筛选与分页，仅展示不发送通知。见 [使用说明](docs/方程式异动.md)。
 - **运行诊断**：只读查看队列、限流、数据接收与窗口样本；面板状态支持精简视图和 gzip。
 
 ## 数据边界
@@ -56,7 +57,7 @@ bash -c 'f=$(mktemp) && trap "rm -f \"$f\"" EXIT && curl -fsSL https://raw.githu
 python3 scripts/build_frontend.py --check
 mkdir -p bin
 CGO_ENABLED=0 go build -trimpath -buildvcs=false \
-  -ldflags='-s -w -X marketwatch/internal/app.Version=v0.9.0' \
+  -ldflags='-s -w -X marketwatch/internal/app.Version=v0.9.1' \
   -o bin/market-watch ./cmd/market-watch
 ./bin/market-watch --version
 ./bin/market-watch --config config.example.yaml --check

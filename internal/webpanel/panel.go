@@ -27,9 +27,12 @@ type Options struct {
 	Apply     func(config.Config, map[string]string, func() error) error
 	Status    func() any
 	// Diagnostics receives the current successfully applied configuration, never startup state.
-	Diagnostics        func(context.Context, config.Config) diagnostics.Snapshot
-	StockSymbols       func(string, int, int) any
-	SpotSymbols        func(string, int, int) any
+	Diagnostics  func(context.Context, config.Config) diagnostics.Snapshot
+	StockSymbols func(string, int, int) any
+	SpotSymbols  func(string, int, int) any
+
+	// EquationEvents reads the separately collected event store; never fetches upstream.
+	EquationEvents     func(context.Context, string, string, int) (any, error)
 	TrustLoopbackProxy bool
 }
 type session struct {
@@ -217,6 +220,10 @@ func (p *Panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case r.URL.Path == "/api/binance-stocks-catalog":
 			p.mu.Unlock()
 			p.binanceCatalog(w, r, key)
+			return
+		case r.URL.Path == "/api/equation-events":
+			p.mu.Unlock()
+			p.equationEvents(w, r)
 			return
 		case r.URL.Path == "/api/stock-extreme-symbols" && r.Method == "GET":
 			p.mu.Unlock()

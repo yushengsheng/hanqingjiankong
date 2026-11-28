@@ -15,6 +15,7 @@ SOURCES = (
     "frontend/03-diagnostics.js",
     "frontend/04-configuration-workbench.js",
     "frontend/05-catalog-settings.js",
+    "frontend/05-equation-events.js",
     "frontend/06-session-bootstrap.js",
 )
 OUTPUT = "internal/webpanel/assets/app.js"

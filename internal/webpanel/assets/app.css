@@ -527,6 +527,36 @@ details[open] .history-chevron { transform: rotate(90deg); }
 .diagnostics-card dt { color: var(--muted); }
 .diagnostics-card dd { margin: 0; overflow-wrap: anywhere; }
 .extreme-rank-price-note { padding: 10px 12px; border-left: 3px solid var(--border); background: var(--soft); }
+.equation-panel, .equation-list, .equation-event, .equation-health { min-width: 0; overflow-wrap: anywhere; }
+.equation-panel { margin-block: 18px; }
+.equation-panel .section-heading { padding: 0 0 16px; }
+.equation-filter, .equation-meta, .equation-pagination { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.equation-filter { margin-bottom: 16px; }
+.equation-filter .button[aria-pressed="true"] { background: var(--blue-soft, #eaf2ff); color: var(--blue, #1766c7); border-color: currentColor; }
+.equation-panel button, .equation-panel .equation-filter .button { min-height: 44px; max-width: 100%; white-space: normal; }
+.equation-health { padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.equation-channel-health { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; margin-top: 12px; }
+.equation-channel-status { min-width: 0; }
+.equation-channel-status > span { display: block; }
+.equation-pagination { margin-block: 16px; }
+.equation-pagination > p { flex: 1 1 100%; }
+.equation-list { display: grid; gap: 14px; }
+.equation-event { padding: 18px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.equation-event h3 { margin-bottom: 10px; }
+.equation-meta .badge { white-space: normal; }
+.equation-text { white-space: pre-wrap; margin-block: 12px; }
+.equation-event .field-hint, .equation-health .field-hint { font-size: max(12px, .8rem); }
+.equation-metrics { display: flex; flex-wrap: wrap; gap: 4px 20px; margin-top: 12px; }
+.equation-time-part { display: inline-block; max-width: 100%; }
+.equation-event > a { display: inline-flex; align-items: center; min-height: 44px; }
+@media (max-width: 600px) {
+  .equation-event, .equation-health { padding: 12px; }
+  .equation-filter .button { flex: 1 1 45%; min-width: 0; }
+  .equation-pagination button { flex: 1 1 auto; padding-inline: 8px; }
+}
+@media (max-width: 359px) {
+  .equation-filter .button, .equation-pagination button { flex-basis: 100%; }
+}
 @media print {
   .topbar, .section-nav, .save-bar, .page-footer, button { display: none !important; }
   body { background: white; }
