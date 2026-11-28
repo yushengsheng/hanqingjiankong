@@ -1,0 +1,9 @@
+[Unit]
+Description=Renew only the installer-owned Market Watch certificate
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/opt/market-watch/certbot/bin/certbot renew --non-interactive --config-dir /etc/market-watch/letsencrypt --work-dir /var/lib/market-watch/certbot-work --logs-dir /var/lib/market-watch/certbot-logs --deploy-hook "/usr/sbin/nginx -t && /usr/bin/systemctl reload nginx.service"

@@ -1,0 +1,17 @@
+{
+  "name": "market-watch-frontend-tests",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Development-only DOM integration tests for bundled Configure assets",
+  "scripts": {
+    "test": "python3 ../../scripts/build_frontend.py --check && node --test *.test.cjs",
+    "test:chromium": "python3 ../../scripts/build_frontend.py --check && node --test playwright-mw.cjs playwright-design.cjs playwright-panel-status.cjs",
+    "check": "python3 ../../scripts/build_frontend.py --check && node --check ../../internal/webpanel/assets/app.js"
+  },
+  "devDependencies": {
+    "jsdom": "26.1.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

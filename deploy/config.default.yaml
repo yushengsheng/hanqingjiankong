@@ -1,0 +1,33 @@
+# New installs observe only; watchlist and alerts start empty.
+dry_run: true
+equity_source: binance_stocks
+poll_interval: 30s
+request_timeout: 10s
+history_retention: 32d
+database: /var/lib/market-watch/data/market-watch.db
+binance:
+  base_url: https://api.binance.com
+alpaca:
+  data_url: https://data.alpaca.markets
+  trading_url: https://paper-api.alpaca.markets
+  key_env: ALPACA_API_KEY
+  secret_env: ALPACA_API_SECRET
+  feed: iex
+webhook:
+  url_env: MARKET_WEBHOOK_URL
+  headers_env: MARKET_WEBHOOK_HEADERS
+  timeout: 10s
+  ttl: 5m
+  max_attempts: 1
+  retry_interval: 30s
+  retry_unsafe: false
+  allow_http: false
+markets:
+  binance:
+    symbols: []
+    strategies: []
+  alpaca:
+    symbols: []
+    strategies: []
+alerts: []
+endpoints: []

@@ -1,0 +1,40 @@
+# 默认只观察、演练；不会发送通知。逐标的警报在每行「警报」中添加。
+dry_run: true
+equity_source: binance_stocks
+poll_interval: 30s
+request_timeout: 10s
+history_retention: 32d
+database: ./data/market-watch.db
+binance:
+  base_url: https://api.binance.com
+alpaca:
+  data_url: https://data.alpaca.markets
+  trading_url: https://paper-api.alpaca.markets
+  key_env: ALPACA_API_KEY
+  secret_env: ALPACA_API_SECRET
+  feed: iex
+webhook:
+  url_env: MARKET_WEBHOOK_URL
+  headers_env: MARKET_WEBHOOK_HEADERS
+  timeout: 10s
+  ttl: 5m
+  max_attempts: 1
+  retry_interval: 30s
+  retry_unsafe: false
+  allow_http: false
+markets:
+  binance:
+    symbols: [BTCUSDT, ETHUSDT]
+    strategies: []
+  alpaca:
+    # 股票使用币安公开买卖报价中间价；同口径历史需从接入后持续积累。
+    symbols: []
+    strategies: []
+alerts: []
+endpoints:
+  - id: default
+    name: 原有通知
+    url_env: MARKET_WEBHOOK_URL
+    headers_env: MARKET_WEBHOOK_HEADERS
+# 每个警报条件需指定webhook_id，且目标URL已配置。
+# 不在源码/示例文件填写真实URL或认证头。

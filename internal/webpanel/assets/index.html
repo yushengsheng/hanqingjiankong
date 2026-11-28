@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="referrer" content="no-referrer">
+  <title>行情监控 · 自选观察</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">跳至观察工作台</a>
+  <noscript><p class="notice error">此配置页面需要启用 JavaScript。页面不依赖外部脚本。</p></noscript>
+  <section id="login-view" class="login-view" aria-labelledby="login-title">
+    <div class="login-panel">
+      <p class="eyebrow">MARKET WATCH</p>
+      <h1 id="login-title">登录行情监控</h1>
+      <p class="muted">管理自选观察、逐标的警报与通知目标。凭据不会保存在浏览器存储中。</p>
+      <p id="login-message" class="notice" role="status" aria-live="polite">正在检查登录状态…</p>
+      <form id="login-form">
+        <fieldset id="login-fields" class="plain-fieldset" disabled>
+          <div class="field"><label for="username">用户名</label><input id="username" name="username" autocomplete="username" required maxlength="256" spellcheck="false" autocapitalize="none"></div>
+          <div class="field"><label for="password">密码</label><input id="password" name="password" type="password" autocomplete="current-password" required></div>
+          <button id="login-button" type="submit" class="button primary full-width">登录</button>
+        </fieldset>
+      </form>
+      <button id="session-retry" type="button" class="button secondary full-width" hidden>重新检查登录状态</button>
+    </div>
+  </section>
+
+  <div id="app-view" hidden>
+    <header class="topbar">
+      <a class="brand" href="#main-content">行情监控 <span>观察工作台</span></a>
+      <button id="logout-button" class="button secondary" type="button">退出登录</button>
+    </header>
+    <main id="main-content" tabindex="-1" class="workspace">
+      <div class="page-heading"><div><div class="page-title-row"><h1>自选观察</h1><div id="runtime-control" class="connection-settings-row" hidden><span id="runtime-saved-summary" class="badge" role="status">保存状态未知</span><button id="runtime-toggle" class="button connection-settings-button" type="button" aria-label="设置运行与轮询" aria-expanded="false" aria-controls="runtime-section">设置</button></div></div><p class="muted">添加或移除观察即时保存；逐标的警报与通知目标独立保存。</p></div><span id="connection-badge" class="badge">正在连接</span></div>
+      <p id="page-message" class="notice" role="status" aria-live="polite" hidden></p>
+      <button id="retry-settings" type="button" class="button secondary retry-button" hidden>重试载入配置</button>
+      <div id="configuration-slot"></div>
+    </main>
+    <footer class="page-footer">面板日期与时间统一显示为北京时间。仅监控，不自动交易。Webhook 接受请求不代表电话已拨通或接听。</footer>
+  </div>
+  <template id="configuration-template">
+    <nav class="section-nav" role="tablist" aria-label="工作台"><button id="tab-monitor" type="button" role="tab" data-tab="monitor" aria-controls="monitor-panel" aria-selected="true">自选观察</button><button id="tab-strategies" type="button" role="tab" data-tab="strategies" aria-controls="strategies-panel" aria-selected="false">警报模板</button><button id="tab-connections" type="button" role="tab" data-tab="connections" aria-controls="connections-panel" aria-selected="false">连接设置</button><button id="tab-extreme" type="button" role="tab" data-tab="extreme" aria-controls="extreme-panel" aria-selected="false">极端监控</button></nav>
+    <div id="market-switch" class="market-switch" role="group" aria-label="选择市场"><button type="button" data-market-switch="binance" aria-pressed="true">币安现货</button><button type="button" data-market-switch="alpaca" aria-pressed="false">美股</button></div>
+    <div class="runtime-line"><span id="equity-source-badge" class="badge" hidden></span><p id="market-source-hint" class="field-hint"></p></div>
+    <p id="migration-note" class="notice" role="status" hidden></p>
+    <details id="stock-history-note" class="history-note" hidden><summary>各窗口需积累真实历史后生效 · 数据说明</summary><p class="field-hint">股票中间价历史从现在开始持续积累并保存；1h、4h、1d、7d 等警报须有对应窗口的真实历史才生效。无免密历史回补，不使用永续或其他来源回补；断线或历史缺口可能需要重新积累。</p></details>
+    <form id="settings-form" novalidate>
+      <fieldset id="settings-fields" class="plain-fieldset">
+        <section id="monitor-panel" role="tabpanel" aria-labelledby="tab-monitor"><div id="watchlists-slot"></div><p id="watch-draft-note" class="notice warning" hidden></p><div class="table-toolbar field"><label for="watch-search">筛选当前自选</label><input id="watch-search" type="search" placeholder="搜索已保存代码" autocomplete="off" spellcheck="false"></div><div class="table-scroll" tabindex="0" role="region" aria-label="已保存自选行情"><table id="watch-table"><caption>已保存观察 · 最新报价；窗口涨跌仅来自实际警报评估</caption><thead aria-label="行情排序" data-mobile-label="排序"></thead><tbody></tbody></table></div><p id="watch-empty" class="empty-state">此市场没有已保存自选。添加观察即可开始，无需警报或凭据。</p></section>
+        <div id="strategies-panel" role="tabpanel" aria-labelledby="tab-strategies" hidden>
+          <section id="templates-section" class="config-section" aria-labelledby="templates-title">
+            <div class="section-heading">
+              <div>
+                <p class="step-label">可复用条件</p>
+                <h2 id="templates-title">警报策略模板</h2>
+                <p class="muted">预设可复用的指标组合。在自选列表中为具体币种或美股配置警报时可一键套用，也支持针对单个标的独立修改指标。</p>
+              </div>
+              <div class="header-actions">
+                <button id="add-template-button" type="button" class="button primary">＋ 新增模板</button>
+                <button id="save-templates-button" type="button" class="button secondary" disabled>保存模板变更</button>
+              </div>
+            </div>
+            <p id="templates-message" class="notice" role="status" aria-live="polite" hidden></p>
+            <div id="template-list" class="cards-grid"></div>
+            <p id="templates-empty" class="empty-state">尚无已保存的警报模板。点击上方「＋ 新增模板」创建常用的指标组合。</p>
+          </section>
+        </div>
+        <div id="connections-panel" role="tabpanel" aria-labelledby="tab-connections" hidden>
+          <section id="runtime-section" class="connection-editor runtime-editor" aria-labelledby="runtime-title" hidden>
+            <h2 id="runtime-title" class="sr-only">运行与轮询</h2>
+            <p class="field-hint">修改后需保存配置才会生效。</p>
+            <div class="runtime-fields field-grid">
+              <label class="check-row mode-toggle" for="dry-run"><input id="dry-run" type="checkbox"><span><strong>安全演练（dry-run）</strong><span class="field-hint">采集并评估行情，不发送 Webhook。</span></span></label>
+              <div class="field"><label for="poll-interval">行情轮询间隔</label><input id="poll-interval" type="text" required autocomplete="off" spellcheck="false" aria-describedby="poll-hint"><p id="poll-hint" class="field-hint">1 秒至 1 小时，支持 1分30秒、1m30s 等。与页面状态刷新无关。</p></div>
+            </div>
+            <p id="mode-warning" class="notice warning" hidden>正式通知模式：保存后可能请求 Webhook，并由你的通知服务触发电话。修改规则也可能在下一轮重新触发。</p>
+          </section>
+          <div class="connection-settings-row">
+            <strong id="binance-catalog-title">币安美股目录</strong>
+            <span id="binance-catalog-badge" class="badge">未读取</span>
+            <span class="connection-key-preview" hidden>API Key <code id="binance-catalog-key-preview"></code></span>
+            <span id="binance-catalog-draft" class="badge warning" hidden>未保存</span>
+            <button id="binance-catalog-toggle" class="button connection-settings-button" type="button" aria-label="设置币安美股目录" aria-expanded="false" aria-controls="binance-catalog-section">设置</button>
+          </div>
+          <section id="binance-catalog-section" class="section-body connection-editor" aria-labelledby="binance-catalog-title" hidden>
+            <p class="field-hint">读取币安真实美股和 ETF 的标的目录，不用于交易或通知。</p>
+            <div class="field compact-field"><label for="binance-catalog-key">只读 API Key</label><input id="binance-catalog-key" type="password" maxlength="64" autocomplete="new-password" autocapitalize="none" spellcheck="false" aria-describedby="binance-catalog-hint" disabled></div>
+            <p id="binance-catalog-hint" class="field-hint">不需要 API Secret。验证成功才保存，仅显示 Key 的前后各 4 位；留空不变。</p>
+            <div class="runtime-line"><button id="binance-catalog-save" type="button" class="button primary" disabled>验证并保存</button><button id="binance-catalog-refresh" type="button" class="button secondary">读取保存状态</button><button id="binance-catalog-clear" type="button" class="button quiet danger-text" disabled hidden>清除 Key</button></div>
+            <p id="binance-catalog-message" class="notice" role="status" aria-live="polite" hidden></p>
+          </section>
+        </div>
+        <div id="extreme-panel" role="tabpanel" aria-labelledby="tab-extreme" hidden>
+          <div id="extreme-market-switch" class="market-switch" role="group" aria-label="选择极端监控市场">
+            <button type="button" data-extreme-market="binance" aria-pressed="true">币安数字货币</button>
+            <button type="button" data-extreme-market="binance_stocks" aria-pressed="false">币安美股</button>
+          </div>
+          <section id="extreme-rankings-section" class="results-section" aria-labelledby="extreme-rankings-title">
+            <div class="extreme-rankings-toolbar">
+              <div class="extreme-rankings-title"><h2 id="extreme-rankings-title">异动排行</h2><span id="extreme-scope-label" class="extreme-scope-label">USDT · 现货</span>
+                <div id="extreme-crypto-filter" class="segmented-control" role="group" aria-label="筛选数字货币榜单">
+                  <button type="button" class="button" data-extreme-crypto="binance" aria-pressed="true">现货 · USDT</button>
+                  <button type="button" class="button" data-extreme-crypto="binance_futures" aria-pressed="false">合约 · USDⓈ-M USDT</button>
+                </div>
+              </div>
+              <div id="extreme-window-filter" class="segmented-control" role="group" aria-label="选择异动窗口">
+                <button type="button" class="button secondary active" data-extreme-window="24h">24小时</button>
+                <button type="button" class="button secondary" data-extreme-window="4h">4小时</button>
+                <button type="button" class="button secondary" data-extreme-window="1h">1小时</button>
+                <button type="button" class="button secondary" data-extreme-window="5m">5分钟</button>
+              </div>
+            </div>
+            <div class="extreme-overview"><span id="extreme-overview-notify" class="extreme-overview-notify">Telegram 通知配置待载入</span><a class="extreme-settings-link" href="#extreme-config-section">通知与阈值设置 <span aria-hidden="true">↗</span></a></div>
+            <div class="extreme-health-bar"><span id="extreme-market-counts" class="extreme-coverage">等待行情接入</span><p id="extreme-data-health" class="notice" role="status" aria-live="polite">尚未读取榜单状态。</p></div>
+            <p id="extreme-rank-price-note" class="field-hint extreme-rank-price-note" hidden>榜单优先使用实时买一；当前窗口买一榜无结果时，整体回退原始价格榜，涨跌两侧不混用。Telegram 告警仍只用原始价格，不使用买一或快照。快照不参与实时排行；报价新鲜不证明当前可交易。</p>
+            <div class="extreme-boards-grid">
+              <section class="ranking-board gainer-board" aria-labelledby="extreme-gainers-title">
+                <div class="ranking-board-header"><h3 id="extreme-gainers-title" class="ranking-title">涨幅榜</h3><span class="ranking-board-caption">TOP 10</span></div>
+                <div class="rank-columns" aria-hidden="true"><span>交易对</span><span>最新价 · USDT</span><span>涨跌幅</span></div>
+                <div id="extreme-gainers-list" class="rank-list"></div><p id="extreme-gainers-empty" class="empty-state">等待行情接入，收到有效数据后显示排行。</p>
+              </section>
+              <section class="ranking-board loser-board" aria-labelledby="extreme-losers-title">
+                <div class="ranking-board-header"><h3 id="extreme-losers-title" class="ranking-title">跌幅榜</h3><span class="ranking-board-caption">TOP 10</span></div>
+                <div class="rank-columns" aria-hidden="true"><span>交易对</span><span>最新价 · USDT</span><span>涨跌幅</span></div>
+                <div id="extreme-losers-list" class="rank-list"></div><p id="extreme-losers-empty" class="empty-state">等待行情接入，收到有效数据后显示排行。</p>
+              </section>
+            </div>
+            <details id="extreme-source-details" class="extreme-source-details"><summary>数据范围与连接详情</summary>
+              <div class="extreme-source-body"><p id="extreme-source-diagnostics" class="field-hint"></p><p id="extreme-source-scope" class="field-hint"></p><p id="extreme-source-windows" class="field-hint"></p></div>
+            </details>
+          </section>
+          <section id="extreme-config-section" class="extreme-settings" aria-labelledby="extreme-config-title">
+            <div class="extreme-notification-bar">
+              <div class="extreme-notification-copy">
+                <h2 id="extreme-config-title">Telegram 通知</h2>
+                <span id="extreme-status-badge" class="badge">通知配置尚未载入</span>
+              </div>
+              <button id="extreme-notifications-toggle" type="button" class="button connection-settings-button" aria-label="通知设置" aria-expanded="false" aria-controls="extreme-notifications-editor">设置</button>
+            </div>
+            <p id="extreme-status-desc" class="field-hint extreme-mode-hint">静音不停止行情扫描；修改后保存并核对才生效。</p>
+            <p id="extreme-stock-alert-readiness" class="notice" role="status" hidden></p>
+            <div id="extreme-notifications-editor" class="extreme-notification-actions" hidden>
+                <div id="extreme-toggle-control" class="segmented-control" role="group" aria-label="Telegram 通知开关">
+                  <button type="button" id="extreme-toggle-btn-on" class="button active" data-extreme-notify="true">开启 Telegram 通知</button>
+                  <button type="button" id="extreme-toggle-btn-off" class="button" data-extreme-notify="false">关闭 Telegram 通知（静音）</button>
+                </div>
+                <div class="extreme-save-actions">
+                  <button id="save-extreme-btn" type="button" class="button primary">保存通知</button>
+                </div>
+            </div>
+            <p id="extreme-message" class="notice" role="status" aria-live="polite" hidden></p>
+            <section class="extreme-threshold-details" aria-labelledby="extreme-threshold-title">
+              <div class="extreme-notification-bar">
+                <div class="extreme-notification-copy"><h2 id="extreme-threshold-title">触发阈值</h2><span id="extreme-threshold-summary" class="extreme-threshold-summary">读取已保存配置…</span></div>
+                <button id="extreme-threshold-toggle" type="button" class="button connection-settings-button" aria-label="阈值设置" aria-expanded="false" aria-controls="extreme-threshold-details">设置</button>
+              </div>
+              <div id="extreme-threshold-details" class="extreme-threshold-body" hidden>
+                <p id="extreme-threshold-hint" class="field-hint"></p>
+                <div class="field-grid extreme-thresholds-grid">
+                  <div class="field"><label for="extreme-thresh-5m">5 分钟 <span class="muted">/ %</span></label><input id="extreme-thresh-5m" form="extreme-form" type="number" step="0.1" min="0.1" max="500" value="10" autocomplete="off"></div>
+                  <div class="field"><label for="extreme-thresh-1h">1 小时 <span class="muted">/ %</span></label><input id="extreme-thresh-1h" form="extreme-form" type="number" step="0.1" min="0.1" max="1000" value="20" autocomplete="off"></div>
+                  <div class="field"><label for="extreme-thresh-4h">4 小时 <span class="muted">/ %</span></label><input id="extreme-thresh-4h" form="extreme-form" type="number" step="0.1" min="0.1" max="2000" value="30" autocomplete="off"></div>
+                  <div class="field"><label for="extreme-thresh-24h">24 小时 <span class="muted">/ %</span></label><input id="extreme-thresh-24h" form="extreme-form" type="number" step="0.1" min="0.1" max="5000" value="50" autocomplete="off"></div>
+                </div>
+                <div class="extreme-save-actions extreme-threshold-actions"><button id="save-extreme-thresholds" type="button" class="button primary">保存阈值</button></div>
+              </div>
+              <p id="extreme-threshold-message" class="notice" role="status" aria-live="polite" hidden></p>
+            </section>
+            <div class="extreme-save-actions extreme-reload-actions">
+              <p id="extreme-conflict" class="field-hint" hidden>配置需要重新载入确认，暂不重复提交。</p>
+              <button id="reload-extreme-btn" type="button" class="button secondary">重新载入配置</button>
+            </div>
+          </section>
+          <section id="extreme-stock-directory" class="extreme-settings extreme-stock-directory" aria-labelledby="extreme-stock-directory-title" hidden>
+            <div class="extreme-directory-toolbar">
+              <div><h2 id="extreme-stock-directory-title">币安美股目录</h2><p class="field-hint">包含尚未收到报价的目录标的。实时买一可用于排行；买一快照仅供目录展示，不参与实时排行或告警。Telegram 通知仍只用原始价格。快照查询时间不是行情时间；历史报价不是当前行情。报价新鲜度和阶段不证明当前可交易。</p></div>
+              <div class="field"><label for="extreme-stock-search">搜索标的代码</label><input id="extreme-stock-search" form="extreme-form" type="search" maxlength="32" autocomplete="off" spellcheck="false" placeholder="例如 AAPL"></div>
+            </div>
+            <p id="extreme-stock-cap-summary" class="field-hint" role="status"></p>
+            <p id="extreme-stock-list-message" class="notice" role="status" hidden></p>
+            <table id="extreme-stock-table" class="extreme-stock-table" hidden>
+              <thead><tr><th scope="col">标的</th><th scope="col">价格 · USD</th><th scope="col">报价状态</th><th scope="col">报价时间 / 阶段 / 查询时间</th><th scope="col">市值 · USD</th></tr></thead>
+              <tbody></tbody>
+            </table>
+            <div class="extreme-save-actions extreme-directory-pagination">
+              <span id="extreme-stock-page" class="field-hint" role="status"></span>
+              <button id="extreme-stock-prev" type="button" class="button secondary" disabled>上一页</button>
+              <button id="extreme-stock-next" type="button" class="button secondary" disabled>下一页</button>
+            </div>
+          </section>
+          <section id="extreme-spot-directory" class="extreme-settings extreme-spot-directory" aria-labelledby="extreme-spot-directory-title" hidden>
+            <div class="extreme-directory-toolbar">
+              <div><h2 id="extreme-spot-directory-title">币安现货目录</h2><p class="field-hint">包含币安现货正在交易的交易对，覆盖全部计价币种，不限于上方 USDT 异动榜单。没有可用报价的交易对也会列出；报价源时间是行情更新时间，不代表每笔交易发生的时间。</p></div>
+              <div class="field"><label for="extreme-spot-search">搜索现货交易对</label><input id="extreme-spot-search" form="extreme-form" type="search" maxlength="128" autocomplete="off" spellcheck="false" placeholder="例如 ETHBTC"></div>
+            </div>
+            <p id="extreme-spot-catalog" class="field-hint" hidden></p>
+            <p id="extreme-spot-list-message" class="notice" role="status" hidden></p>
+            <table id="extreme-spot-table" class="extreme-spot-table" hidden>
+              <thead><tr><th scope="col">交易对</th><th scope="col">价格 / 计价币种</th><th scope="col">报价状态</th><th scope="col">报价源时间</th></tr></thead>
+              <tbody></tbody>
+            </table>
+            <div class="extreme-save-actions extreme-directory-pagination">
+              <span id="extreme-spot-page" class="field-hint" role="status"></span>
+              <button id="extreme-spot-prev" type="button" class="button secondary" disabled>上一页</button>
+              <button id="extreme-spot-next" type="button" class="button secondary" disabled>下一页</button>
+            </div>
+          </section>
+        </div>
+
+        <section id="binance-section" class="config-section market-section" data-market="binance" aria-labelledby="binance-title">
+          <div class="section-heading"><p class="step-label">02 / CRYPTO</p><h2 id="binance-title">数字货币</h2><p class="muted">币安现货关注池。全部标的共用本市场策略，与美股互不影响。</p></div>
+          <div class="section-body">
+            <div class="watchlist-panel"><div class="field"><label for="binance-symbols">数字货币关注列表</label><textarea id="binance-symbols" rows="3" autocomplete="off" spellcheck="false" autocapitalize="none" aria-describedby="binance-symbols-hint"></textarea><p id="binance-symbols-hint" class="field-hint">大小写、全角及交易对分隔同义，重复自动合并；不补 USDT。使用逗号、分号、换行明确分组，空格分隔完整代码仍可用。清空保存停止此市场监控。</p></div><p class="pool-counts" aria-live="polite"><span>关注 <strong id="binance-symbol-count">0</strong> 个标的</span><span>统一策略 <strong id="binance-strategy-count">0</strong> 条</span><span>应用条件 <strong id="binance-condition-count">0</strong> 个</span></p></div>
+            <div class="subsection-heading strategy-heading"><h3>数字货币统一策略</h3></div><p class="field-hint strategy-intro">每个标的应用以下全部条件，独立触发与冷却。滚动窗口涨跌幅不是今日开盘涨跌。</p>
+            <div id="binance-strategies"></div><p id="binance-strategies-empty" class="empty-state">尚无统一策略。空关注池可以保存；添加标的后至少需要一条策略。</p><button id="add-binance-strategy" type="button" class="button secondary">＋ 添加数字货币策略</button>
+          </div>
+        </section>
+        <section id="alpaca-section" class="config-section market-section" data-market="alpaca" aria-labelledby="alpaca-title">
+          <div class="section-heading"><p class="step-label">03 / STOCKS</p><h2 id="alpaca-title">美股</h2><p class="muted">Alpaca 美股关注池。仅使用此处策略，受交易时段与数据权限限制。</p></div>
+          <div class="section-body">
+            <div class="watchlist-panel"><div class="field"><label for="alpaca-symbols">美股关注列表</label><textarea id="alpaca-symbols" rows="3" autocomplete="off" spellcheck="false" autocapitalize="none" aria-describedby="alpaca-symbols-hint"></textarea><p id="alpaca-symbols-hint" class="field-hint">大小写、全角及代码内空白同义，保留点与短横线，重复自动合并。使用逗号、分号、空白或换行分隔。清空保存停止此市场监控。</p></div><p class="pool-counts" aria-live="polite"><span>关注 <strong id="alpaca-symbol-count">0</strong> 个标的</span><span>统一策略 <strong id="alpaca-strategy-count">0</strong> 条</span><span>应用条件 <strong id="alpaca-condition-count">0</strong> 个</span></p></div>
+            <div class="subsection-heading strategy-heading"><h3>美股统一策略</h3></div><p class="field-hint strategy-intro">与数字货币独立。未配置时保持空白，不预设已保存阈值；可以为空池保留模板策略。</p>
+            <div id="alpaca-strategies"></div><p id="alpaca-strategies-empty" class="empty-state">尚无统一策略。空关注池可以保存；添加标的后至少需要一条策略。</p><button id="add-alpaca-strategy" type="button" class="button secondary">＋ 添加美股策略</button>
+          </div>
+        </section>
+        <section id="credentials-section" class="config-section" aria-labelledby="credentials-title">
+          <div class="section-heading"><p class="step-label">04 / 接入</p><h2 id="credentials-title">通知与凭据</h2><p class="muted">只写入，不回显。所有空白凭据输入框均保留原值。</p></div>
+          <div class="section-body">
+            <div class="subsection-heading"><h3>通知 Webhook</h3><span id="webhook-badge" class="badge">未配置</span></div>
+            <div class="runtime-line" aria-live="polite"><span id="webhook-saved-state" class="badge">保存状态未知</span><span id="webhook-mode-state" class="badge">自动通知模式未知</span></div>
+            <p class="field-hint">保存地址不等于启用自动通知，也不代表电话已拨通。下方测试仅使用已保存配置。</p>
+            <div class="runtime-line"><button id="test-webhook" type="button" class="button secondary" disabled>发送一次测试</button><button id="refresh-webhook-test" type="button" class="button secondary">刷新测试状态</button></div>
+            <p id="webhook-test-result" class="notice" role="status" aria-live="polite">尚无测试记录；服务重启会清空记录，不代表配置丢失。</p>
+            <div class="field"><label for="webhook-url">替换 Webhook URL</label><input id="webhook-url" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="none" aria-describedby="webhook-hint"><p id="webhook-hint" class="field-hint">仅输入新地址。使用 HTTPS；URL 可能包含密钥，不在此显示已有地址。</p></div>
+            <details id="headers-details"><summary>替换认证请求头（可选）</summary><div class="field"><label for="webhook-headers">请求头 JSON 对象</label><textarea id="webhook-headers" rows="3" autocomplete="off" spellcheck="false" aria-describedby="headers-hint"></textarea><p id="headers-hint" class="field-hint">键和值均为字符串，例如 Authorization 对应服务要求的认证值。留空保留；输入 {} 清空请求头。保存成功后输入内容会清除。</p></div></details>
+            <label class="check-row danger-text" for="clear-webhook"><input id="clear-webhook" type="checkbox"><span>删除已配置的 Webhook 及请求头<span class="field-hint">保存后生效。若需停发通知，请同时开启安全演练。</span></span></label>
+            <div id="alpaca-credentials" class="separated"><div class="subsection-heading"><h3>Alpaca 数据凭据</h3><span id="alpaca-badge" class="badge">未配置</span></div>
+            <div class="field-grid"><div class="field"><label for="alpaca-key">替换 API Key</label><input id="alpaca-key" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="none"></div><div class="field"><label for="alpaca-secret">替换 API Secret</label><input id="alpaca-secret" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="none"></div></div>
+            <p class="field-hint">仅用于行情访问，不进行交易。无凭据也可观察美股公开参考；美股警报需要数据凭据。首次配置请成对填写，不回显或测试凭据。</p>
+            </div><p id="equity-connection-hint" class="notice" hidden>美股行情来自币安公开接口，无需 API 密钥。股票/ETF USDT 永续合约实际成交价，非美股现货。</p>
+          </div>
+        </section>
+      </fieldset>
+      <div class="save-bar"><div class="save-copy"><strong id="dirty-label">配置已同步</strong><span id="revision-label" class="field-hint"></span><p id="save-message" role="status" aria-live="polite" class="notice" hidden></p><button id="conflict-reload" type="button" class="text-button" hidden>放弃本地编辑，载入最新配置</button></div><div class="save-actions"><button id="reload-button" class="button secondary" type="button">重新载入</button><button id="save-button" class="button primary" type="submit" disabled>保存配置</button></div></div>
+    </form>
+    <form id="extreme-form" hidden></form>
+    <section id="named-webhooks" class="config-section" hidden aria-labelledby="named-webhooks-title"><div class="section-heading"><div><p class="step-label">通知目标</p><h2 id="named-webhooks-title">通知连接</h2><p class="muted">管理接收警报通知的 Webhook 目标。地址与请求头加密存储不回显；保存不发送测试电话。</p></div><div class="header-actions"><button id="add-endpoint" type="button" class="button primary">＋ 新增通知连接</button><button id="save-endpoints" type="button" class="button secondary" disabled>保存连接配置</button></div></div><div class="section-body"><p id="endpoints-message" class="notice" role="status" aria-live="polite" hidden></p><div id="endpoint-list" class="cards-grid"></div></div></section>
+    <div id="alert-dialog" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="alert-dialog-title" hidden><section class="modal-panel modal-panel-alert"><div class="results-heading modal-header"><div><h2 id="alert-dialog-title">标的警报</h2><p class="field-hint">仅对这个标的生效。配置存在不代表通知已启用；修改后请点击右下角保存生效。</p></div><button id="close-alert-dialog" type="button" class="button secondary">关闭</button></div><div class="modal-body"><div class="template-apply-bar"><div class="field compact-field"><label for="apply-template-select">套用警报模板快速填充</label><div class="select-with-button"><select id="apply-template-select"><option value="">— 选择模板快速填充 —</option></select><button id="apply-template-btn" type="button" class="button secondary">套用模板</button></div></div><p class="field-hint">套用后可点击卡片「设置」自由修改单个指标，保存仅对此标的生效。</p></div><p id="alert-target-guidance" class="notice warning" hidden>请先在连接设置添加并保存通知目标，再选择目标配置警报。</p><fieldset id="alert-fields" class="plain-fieldset"><div id="alert-conditions" class="conditions-list"></div><p id="alert-conditions-empty" class="empty-state" hidden>尚未添加警报条件，可点击下方「＋ 添加条件」开始配置，或套用模板。</p><div class="add-condition-row"><button id="add-alert-condition" type="button" class="button secondary">＋ 添加条件</button></div></fieldset></div><div class="modal-footer"><p id="alert-message" class="notice" role="status" aria-live="polite" hidden></p><div class="modal-actions-right modal-actions-bar"><button id="clear-symbol-alerts" type="button" class="button quiet danger-text" hidden>删除此标的警报</button><button id="save-symbol-alerts" type="button" class="button primary">保存此标的警报</button></div></div></section></div>
+    <div id="template-dialog" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="template-dialog-title" hidden><section class="modal-panel modal-panel-template"><div class="results-heading modal-header"><div><h2 id="template-dialog-title">编辑警报模板</h2><p class="field-hint">设置通用的警报指标组合。保存后，在任何币种或美股中都可以一键套用该模板，也可继续单独微调。</p></div><button id="close-template-dialog" type="button" class="button secondary">关闭</button></div><div class="modal-body"><fieldset id="template-fields" class="plain-fieldset"><div class="field"><label for="template-name-input">模板名称</label><input id="template-name-input" type="text" placeholder="例如：急跌监控 3% / 大盘稳健 5%" maxlength="80" autocomplete="off" spellcheck="false"></div><div id="template-conditions" class="conditions-list"></div><p id="template-conditions-empty" class="empty-state" hidden>尚未添加模板条件，可点击下方「＋ 添加条件」开始配置。</p><div class="add-condition-row"><button id="add-template-condition" type="button" class="button secondary">＋ 添加条件</button></div></fieldset></div><div class="modal-footer"><p id="template-message" class="notice" role="status" aria-live="polite" hidden></p><div class="modal-actions-right modal-actions-bar"><button id="confirm-template-btn" type="button" class="button primary">确认保存模板</button></div></div></section></div>
+    <section id="alert-history-section" class="results-section alert-history-section" aria-labelledby="alert-history-title">
+      <details id="alert-history-details" class="alert-history-details">
+        <summary class="alert-history-summary">
+          <div class="alert-history-summary-left">
+            <span class="history-chevron" aria-hidden="true">▶</span>
+            <div>
+              <p class="step-label">触发记录</p>
+              <h2 id="alert-history-title">警报触发历史</h2>
+            </div>
+          </div>
+          <div class="history-summary-right">
+            <span id="alert-history-count" class="badge">0 次触发</span>
+            <span id="alert-history-toggle-hint" class="history-toggle-hint">点击展开</span>
+          </div>
+        </summary>
+        <div class="alert-history-body">
+          <div class="history-toolbar">
+            <p class="field-hint">仅展示全市场最近 50 条触发记录，不是全部历史或累计次数；筛选与计数仅针对这批记录。触发不代表 Webhook 或 Telegram 已送达，渠道接受 HTTP 请求也不代表最终送达。</p>
+            <div id="alert-history-filter" class="segmented-control" role="group" aria-label="筛选历史市场">
+              <button type="button" class="button secondary active" data-history-filter="all">全部</button>
+              <button type="button" class="button secondary" data-history-filter="binance">数字货币</button>
+              <button type="button" class="button secondary" data-history-filter="alpaca">美股</button>
+            </div>
+          </div>
+          <div id="alert-history-list" class="history-list"></div>
+          <p id="alert-history-empty" class="empty-state">尚无警报触发历史。当行情达到设定阈值触发警报时，将在此自动展示。</p>
+        </div>
+      </details>
+    </section>
+    <details id="runtime-diagnostics" class="runtime-diagnostics"><summary>运行诊断 · 只读</summary>
+      <div class="diagnostics-body"><p class="field-hint">仅在展开或点击刷新时读取；不触发采集、重试或测试通知。未知不表示正常；通知服务接受请求也不代表最终送达。</p>
+        <button id="refresh-diagnostics" class="button secondary" type="button">刷新诊断</button>
+        <p id="diagnostics-message" class="notice" role="status" aria-live="polite">尚未读取运行诊断。</p>
+        <div id="diagnostics-values" class="diagnostics-grid"></div>
+        <p id="diagnostics-updated" class="field-hint"></p>
+      </div>
+    </details>
+    <section id="results-section" class="results-section" aria-labelledby="results-title">
+      <div class="results-heading"><div><p class="step-label">运行状态 / 只读</p><h2 id="results-title">最近一轮结果</h2></div><button id="refresh-status" class="button secondary" type="button">刷新状态</button></div>
+      <p class="field-hint">只展示服务器返回的数据，不会触发采集或测试通知。「达到阈值」不代表通知已送达。</p>
+      <div class="runtime-line"><span id="running-badge" class="badge">状态未知</span><span id="actual-mode" class="badge">模式未知</span><span id="last-tick" class="muted">尚无采集时间</span></div>
+      <p id="status-message" class="notice" role="status" aria-live="polite" hidden></p>
+      <details id="result-details"><summary>原始评估详情 · 只读</summary><div id="result-list" class="result-list"></div><p id="results-empty" class="empty-state">等待服务器返回监控结果。</p></details>
+      <p id="status-updated" class="field-hint"></p>
+    </section>
+  </template>
+  <template id="watchlist-tools-template">
+    <div class="watchlist-tools"><div class="quick-add"><div class="field"><label data-label="add-symbol">添加自选</label><input data-control="add-symbol" placeholder="完整代码，如 BTCUSDT" autocomplete="off" spellcheck="false" autocapitalize="none"><p class="field-hint">支持 solusdt、btc/usdt、BTC USDT 及全角输入；股票保留点和短横线。不补 USDT，不验证交易所是否存在。</p></div><button data-control="add-button" type="button" class="button primary">＋ 添加</button></div><p data-control="symbol-message" class="notice" role="status" aria-live="polite" hidden></p><div data-control="draft-symbols" class="draft-symbols" aria-label="草稿自选列表"></div><details class="batch-tools"><summary>批量导入 / 编辑完整列表</summary><div class="field"><label data-label="batch-input">追加多个代码</label><textarea data-control="batch-input" rows="2" autocomplete="off" spellcheck="false" autocapitalize="none"></textarea><p class="field-hint">逗号、中文逗号、分号或换行分组；完整代码可用空格分隔，交易对可写 BTC USDT。重复自动合并；任何非法代码使整批不添加。</p></div><button data-control="batch-add" type="button" class="button secondary">追加到草稿</button><div data-control="raw-slot"></div></details></div>
+  </template>
+  <template id="strategy-template">
+    <article class="strategy-card">
+      <div class="strategy-card-heading">
+        <div class="strategy-heading-content">
+          <div class="strategy-heading-title-row">
+            <h3 data-role="strategy-title">条件</h3>
+            <div class="condition-summary-pills" data-role="summary-pills">
+              <span class="condition-pill pill-window" data-role="pill-window">1小时</span>
+              <span class="condition-pill pill-move" data-role="pill-move">双向 ≥ 5%</span>
+              <span class="condition-pill pill-target" data-role="pill-target" hidden></span>
+            </div>
+          </div>
+          <p data-role="strategy-summary" class="field-hint" hidden></p>
+          <p data-role="draft-note" class="draft-note" hidden>未保存的示例策略 · 请按需修改参数，保存后生效。</p>
+        </div>
+        <div class="strategy-card-actions">
+          <button type="button" data-action="toggle-edit" class="button secondary btn-compact" hidden>设置</button>
+          <button type="button" data-action="remove-strategy" class="button quiet danger-text btn-compact">删除</button>
+        </div>
+      </div>
+      <div class="strategy-editor" data-role="strategy-editor">
+        <div class="field-grid strategy-fields">
+          <div class="field"><label>回看窗口</label><input data-field="window" required autocomplete="off" spellcheck="false"><p class="field-hint">1m 至 30d；1d = 滚动 24 小时。支持大小写、空格、全角和中英文单位；天(d)仅可独立使用。</p></div>
+          <div class="field"><label>触发方向</label><select data-field="direction" required><option value="both">上涨或下跌</option><option value="up">仅上涨</option><option value="down">仅下跌</option></select></div>
+          <div class="field"><label>触发阈值（%）</label><input data-field="threshold_percent" type="text" inputmode="decimal" required><p class="field-hint">正数；5、5% 或 ５％ 均表示 5%，达到即触发。</p></div>
+        </div>
+        <div class="strategy-target-slot" data-role="target-slot"></div>
+        <details class="strategy-advanced"><summary>高级 · 冷却、数据质量与技术 ID</summary><div class="field-grid">
+          <div class="field"><label>策略 ID</label><input data-field="id" required maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,127}" autocomplete="off" spellcheck="false" autocapitalize="none"><p class="field-hint">自动生成，本市场内唯一；通常无需修改。</p></div>
+          <div class="field"><label>通知冷却时间</label><input data-field="cooldown" required autocomplete="off" spellcheck="false"><p class="field-hint">同一方向最短通知间隔；0s 为无冷却。</p></div>
+          <div class="field"><label>重新布防比例</label><input data-field="reset_ratio" type="text" inputmode="decimal" required><p class="field-hint">大于 0、小于 1，不接受百分号。支持全角数字和空格；回落到阈值 × 此比例以下才重新布防。</p></div>
+          <div class="field"><label>参考时间容许偏差</label><input data-field="anchor_tolerance" required autocomplete="off" spellcheck="false"><p class="field-hint">正时长；参考价不得晚于窗口目标时刻。</p></div>
+          <div class="field"><label>行情最长有效期</label><input data-field="max_price_age" required autocomplete="off" spellcheck="false"><p class="field-hint">正时长；过期行情跳过，不触发通知。</p></div>
+        </div></details>
+        <div class="strategy-editor-footer" data-role="editor-footer" hidden>
+          <button type="button" class="button secondary btn-compact" data-action="collapse-edit">完成设置</button>
+        </div>
+      </div>
+    </article>
+  </template>
+</body>
+</html>

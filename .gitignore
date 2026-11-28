@@ -1,0 +1,36 @@
+# Local runtime state / credentials (never publish)
+/config.yaml
+/.env
+/.env.*
+/data/
+/backups/
+/logs/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.lock
+*.pem
+*.key
+*.p12
+*.pfx
+panel-login.json
+panel-auth.json
+panel-state.json*
+
+# Build and development artifacts
+/bin/
+/dist/
+/node_modules/
+**/node_modules/
+__pycache__/
+*.py[cod]
+.coverage
+htmlcov/
+coverage/
+*.log
+/tests/frontend/evidence*/
+/tests/frontend/formal-*/
+/gates-iteration/
+.DS_Store

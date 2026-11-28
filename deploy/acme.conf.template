@@ -1,0 +1,10 @@
+server {
+    listen 80;
+    server_name @HOST@;
+    location ^~ /.well-known/acme-challenge/ {
+        root @WEBROOT@;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+    location / { return 404; }
+}

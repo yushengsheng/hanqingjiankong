@@ -1,0 +1,29 @@
+[Unit]
+Description=Market Watch isolated one-line installation
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=marketwatch
+Group=marketwatch
+WorkingDirectory=/var/lib/market-watch
+ExecStart=/opt/market-watch/current/bin/market-watch --config /etc/market-watch/config.yaml --listen 127.0.0.1:@INTERNAL_PORT@ --behind-proxy --auth-file /var/lib/market-watch/data/panel-auth.json --setup-file /var/lib/market-watch/data/panel-setup.json --state-file /var/lib/market-watch/data/panel-state.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/market-watch
+RestrictSUIDSGID=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
