@@ -42,9 +42,10 @@ func loadStates(ctx context.Context, tx *sql.Tx, key, direction string) ([]direc
 	} else {
 		states = []directionState{{direction: direction}}
 	}
-	const query = `SELECT direction,active,last_event,last_quote FROM rule_state
-		WHERE rule_key=? AND direction IN (?,?)`
-	rows, err := tx.QueryContext(ctx, query, key, states[0].direction, states[len(states)-1].direction)
+	// The key includes r.Direction. A single range seek fetches the one
+	// or two rows without building a temporary IN list per evaluation.
+	const query = `SELECT direction,active,last_event,last_quote FROM rule_state WHERE rule_key=?`
+	rows, err := tx.QueryContext(ctx, query, key)
 	if err != nil {
 		return nil, err
 	}

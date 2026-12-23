@@ -75,3 +75,21 @@ func BenchmarkHourlyHistory(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkStockSessionBatch(b *testing.B) {
+	symbols := make([]string, 100)
+	rows := make([]string, len(symbols))
+	for i := range symbols {
+		symbols[i] = fmt.Sprintf("SYM%d", i)
+		rows[i] = fmt.Sprintf(`{"s":%q,"mp":"POST","lrc":"123.45","prc":"120.00","tc":"123.45"}`, symbols[i])
+	}
+	body := []byte(`{"stream":"price","data":{"e":"price","rates":[` + strings.Join(rows, ",") + `]}}`)
+	feed := NewBinanceStocks("wss://example.invalid", symbols)
+	feed.connected = true
+	for b.Loop() {
+		feed.receive(body)
+		if session := feed.StockSession(symbols[len(symbols)-1]); session.Close != 123.45 || session.PreviousClose != 120 {
+			b.Fatal("missing session")
+		}
+	}
+}

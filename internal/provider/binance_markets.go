@@ -124,13 +124,12 @@ func (b *binanceTrades) hourlyPrices(bars []json.RawMessage, end int64) ([]float
 	var bar kline
 	for i, row := range bars {
 		open, close, ok := bar.read(row)
-		var price json.Number
-		if !ok || json.Unmarshal(bar[4], &price) != nil {
+		if !ok {
 			return nil, errResponse
 		}
-		value, err := price.Float64()
+		value := numberPrice(bar[4])
 		expected := end - int64(len(bars)-1-i)*time.Hour.Milliseconds()
-		if close != expected || open != expected-time.Hour.Milliseconds()+1 || err != nil || !validPrice(value) || (b.checkOHLC && !bar.validOHLC(value)) {
+		if close != expected || open != expected-time.Hour.Milliseconds()+1 || value == 0 || (b.checkOHLC && !bar.validOHLC(value)) {
 			return nil, errResponse
 		}
 		prices[i] = value

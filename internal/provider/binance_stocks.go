@@ -48,30 +48,18 @@ type stockRate struct {
 	Today  json.RawMessage `json:"tc"`
 }
 
-func sessionPrice(raw json.RawMessage) float64 {
-	var number json.Number
-	if json.Unmarshal(raw, &number) != nil {
-		return 0
-	}
-	value, err := number.Float64()
-	if err != nil || !validPrice(value) {
-		return 0
-	}
-	return value
-}
-
 func (r stockRate) session(now time.Time) model.StockSession {
-	phase, last := stockPhase(r.Phase), sessionPrice(r.Last)
+	phase, last := stockPhase(r.Phase), numberPrice(r.Last)
 	if phase == "" || last == 0 {
 		return model.StockSession{}
 	}
 	// During rollover Binance keeps the old pair until the closing minute
 	// is final. Require today's close in POST, including on early closes.
 	hasToday := len(r.Today) > 0 && string(r.Today) != "null"
-	if (phase == "POST" || phase == "C" && hasToday) && sessionPrice(r.Today) != last {
+	if (phase == "POST" || phase == "C" && hasToday) && numberPrice(r.Today) != last {
 		return model.StockSession{}
 	}
-	return model.StockSession{Close: last, PreviousClose: sessionPrice(r.Prior), Phase: phase, ReceivedAt: now}
+	return model.StockSession{Close: last, PreviousClose: numberPrice(r.Prior), Phase: phase, ReceivedAt: now}
 }
 
 // BinanceStocks receives public cash-equity BBOs; it never supplies backfilled history.

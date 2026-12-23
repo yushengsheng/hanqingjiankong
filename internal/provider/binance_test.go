@@ -115,3 +115,25 @@ func TestBinanceLatestRejectsMalformedTrade(t *testing.T) {
 		})
 	}
 }
+
+func TestPriceWireFormats(t *testing.T) {
+	for _, tc := range []struct {
+		raw            string
+		quoted, number float64
+	}{
+		{`"10.25"`, 10.25, 10.25}, {`10.25`, 0, 10.25},
+		{`"1.25e2"`, 125, 125}, {`"1\u002e5"`, 1.5, 1.5},
+		{`"+3"`, 3, 0}, {`"012"`, 12, 0}, {`"\u002b3"`, 3, 0},
+		{`null`, 0, 0}, {`"null"`, 0, 0}, {`""`, 0, 0}, {`" 12 "`, 0, 0},
+		{`"NaN"`, 0, 0}, {`"Inf"`, 0, 0}, {`"1e999"`, 0, 0},
+		{`-1`, 0, 0}, {`"0"`, 0, 0}, {`[2]`, 0, 0}, {`{}`, 0, 0},
+	} {
+		raw := []byte(tc.raw)
+		if got := decimalPrice(priceText(raw)); got != tc.quoted {
+			t.Errorf("quoted price %s: got %v, want %v", tc.raw, got, tc.quoted)
+		}
+		if got := numberPrice(raw); got != tc.number {
+			t.Errorf("number price %s: got %v, want %v", tc.raw, got, tc.number)
+		}
+	}
+}

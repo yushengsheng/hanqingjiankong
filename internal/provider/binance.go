@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -73,16 +74,12 @@ func (b *binanceTrades) anchor(ctx context.Context, symbol, pair string, target 
 	var bar kline
 	for _, row := range bars {
 		openTime, closeTime, ok := bar.read(row)
-		var priceText string
-		if !ok || json.Unmarshal(bar[4], &priceText) != nil {
+		if !ok || !validTime(time.UnixMilli(openTime)) || openTime%time.Minute.Milliseconds() != 0 || closeTime-openTime != time.Minute.Milliseconds()-1 {
 			return model.Quote{}, errResponse
 		}
-		if !validTime(time.UnixMilli(openTime)) || openTime%time.Minute.Milliseconds() != 0 || closeTime-openTime != time.Minute.Milliseconds()-1 {
-			return model.Quote{}, errResponse
-		}
-		price, err := strconv.ParseFloat(priceText, 64)
+		price := decimalPrice(priceText(bar[4]))
 		timestamp := time.UnixMilli(closeTime).UTC()
-		if err != nil || !validPrice(price) || !validTime(timestamp) || (b.checkOHLC && !bar.validOHLC(price)) {
+		if price == 0 || !validTime(timestamp) || (b.checkOHLC && !bar.validOHLC(price)) {
 			return model.Quote{}, errResponse
 		}
 		if !timestamp.After(target) && target.Sub(timestamp) <= tolerance && timestamp.After(best.Time) {
@@ -112,16 +109,48 @@ func (bar *kline) read(row json.RawMessage) (open, close int64, ok bool) {
 func (bar *kline) validOHLC(closePrice float64) bool {
 	var prices [3]float64
 	for i := range prices {
-		var text string
-		if json.Unmarshal(bar[i+1], &text) != nil {
-			return false
-		}
-		price, err := strconv.ParseFloat(text, 64)
-		if err != nil || !validPrice(price) {
+		price := decimalPrice(priceText(bar[i+1]))
+		if price == 0 {
 			return false
 		}
 		prices[i] = price
 	}
 	open, high, low := prices[0], prices[1], prices[2]
 	return low <= open && open <= high && low <= closePrice && closePrice <= high
+}
+
+// The enclosing document has already been validated. Only escaped JSON
+// strings need a second decode. Preserve the wire formats: minute closes
+// and OHLC require strings, hourly and session closes use json.Number.
+func priceText(raw json.RawMessage) []byte {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return nil
+	}
+	if bytes.IndexByte(raw, '\\') == -1 {
+		return raw[1 : len(raw)-1]
+	}
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		return nil
+	}
+	return []byte(text)
+}
+
+func numberPrice(raw json.RawMessage) float64 {
+	if len(raw) != 0 && raw[0] == '"' {
+		raw = priceText(raw)
+		// ParseFloat alone would accept non-JSON forms such as "+1".
+		if !json.Valid(raw) {
+			return 0
+		}
+	}
+	return decimalPrice(raw)
+}
+
+func decimalPrice(raw []byte) float64 {
+	price, err := strconv.ParseFloat(string(raw), 64)
+	if err != nil || !validPrice(price) {
+		return 0
+	}
+	return price
 }
