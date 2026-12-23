@@ -9,13 +9,13 @@ from contextlib import contextmanager
 import fcntl
 import gzip
 import hashlib
-import http.client
 import ipaddress
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import resource
 import shutil
 import socket
 import ssl
@@ -184,54 +184,79 @@ def read_release(archive, stage, version, arch):
     return manifest
 
 
-class SafeRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        parsed = urllib.parse.urlsplit(newurl)
-        require(parsed.scheme == 'https' and parsed.hostname in
-                ('github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com')
-                and parsed.username is None and parsed.password is None and parsed.port in (None, 443),
-                '下载重定向不在GitHub HTTPS资产白名单')
-        if parsed.hostname == 'github.com':
-            require(parsed.path.startswith('/' + REPO + '/releases/download/'), '禁止跳转其他GitHub仓库')
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+def download_host(url, redirect):
+    # Feed exactly one quoted URL to curl's stdin. Signed asset URLs stay out of argv and logs.
+    require(0 < len(url) <= 8192 and all('!' <= c <= '~' and c not in '"\\' for c in url), '下载地址无效')
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        raise InstallError('下载地址无效') from None
+    hosts = (('github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com')
+             if redirect else ('github.com', 'api.github.com', 'api.ipify.org'))
+    require(parsed.scheme == 'https' and parsed.hostname in hosts
+            and parsed.netloc.lower() in (parsed.hostname, parsed.hostname + ':443'), '禁止自定义下载源')
+    if parsed.hostname == 'github.com':
+        require(parsed.path.startswith('/' + REPO + '/releases/download/')
+                and '..' not in urllib.parse.unquote(parsed.path).split('/'), '禁止跳转其他GitHub仓库')
+    return parsed.hostname
+
+
+def curl_download(url, path, limit, host):
+    # Older curl versions check --max-filesize only when Content-Length is known.
+    def limit_file():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+    accept = 'application/json' if host == 'api.github.com' else '*/*'
+    timeout = 30 if host == 'api.ipify.org' else 120
+    for hop in range(6):
+        if hop:
+            download_host(url, redirect=True)
+            os.truncate(path, 0)
+        result = subprocess.run([
+            'curl', '-q', '--silent', '--fail', '--globoff', '--proxy', '', '--noproxy', '*',
+            '--proto', '=https', '--tlsv1.2', '--connect-timeout', '15', '--max-time', str(timeout),
+            '--user-agent', 'market-watch-installer/0.10.2', '--header', 'Accept: ' + accept,
+            '--max-filesize', str(limit), '--output', path, '--write-out', '%{http_code}\n%{redirect_url}',
+            '--config', '-'], input=f'url = "{url}"\n'.encode('ascii'), stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'},
+            preexec_fn=limit_file, timeout=timeout + 10)
+        if result.returncode in (7, 18, 28, 52, 55, 56, 92):
+            raise ConnectionError('下载连接中断')
+        require(result.returncode != 63 and os.path.getsize(path) <= limit, '下载内容超过大小限制')
+        status, _, location = result.stdout.partition(b'\n')
+        if result.returncode:
+            code = status.decode('ascii') if re.fullmatch(rb'[0-9]{3}', status) else '---'
+            raise InstallError(f'HTTPS下载失败（curl {result.returncode}，HTTP {code}）')
+        if status == b'200':
+            return
+        require(host != 'api.ipify.org' and status in (b'301', b'302', b'303', b'307', b'308')
+                and location.isascii(), '下载响应状态无效')
+        url = location.decode('ascii')
+    raise InstallError('下载重定向次数过多')
 
 
 def download(url, target, limit, *, expected_size=None):
-    parsed = urllib.parse.urlsplit(url)
-    require(parsed.scheme == 'https' and parsed.hostname in ('github.com', 'api.github.com', 'api.ipify.org'), '禁止自定义下载源')
-    # Explicit no cookie jar, no .netrc, no user proxy environment.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), SafeRedirect())
-    request = urllib.request.Request(url, headers={'User-Agent': 'market-watch-installer/0.10.1', 'Accept': 'application/json' if parsed.hostname == 'api.github.com' else '*/*'})
+    host = download_host(url, redirect=False)
     if expected_size is not None:
         require(type(expected_size) is int and 0 < expected_size <= limit, '发行文件大小无效')
-    attempts = 3 if parsed.hostname in ('github.com', 'api.github.com') else 1
+    attempts = 1 if host == 'api.ipify.org' else 3
     for attempt in range(attempts):
         try:
-            with opener.open(request, timeout=30) as response, tempfile.NamedTemporaryFile(dir=Path(target).parent) as out:
-                # Bounded HTTPResponse.read(n) can return EOF without raising IncompleteRead.
-                length = response.length
-                if length is not None:
-                    require(length <= limit, '下载内容超过大小限制')
-                    require(expected_size is None or length == expected_size, '响应长度与发行文件大小不符')
-                else:
-                    length = expected_size
-                while block := response.read(128 * 1024):
-                    require(out.tell() + len(block) <= limit, '下载内容超过大小限制')
-                    out.write(block)
-                if length is not None and out.tell() < length:
-                    raise http.client.IncompleteRead(b'', length - out.tell())
-                require(length is None or out.tell() == length, '下载内容长度无效')
-                out.flush()
+            with tempfile.NamedTemporaryFile(dir=Path(target).parent) as out:
+                curl_download(url, out.name, limit, host)
+                size = os.fstat(out.fileno()).st_size
+                if expected_size is not None:
+                    if size < expected_size:
+                        raise ConnectionError('下载内容不完整')
+                    require(size == expected_size, '响应长度与发行文件大小不符')
                 os.link(out.name, target)  # Publish only complete downloads, never overwrite.
                 return
-        except (OSError, http.client.HTTPException) as exc:
-            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-            if isinstance(exc, urllib.error.HTTPError):
-                exc.close()
-            transient = isinstance(cause, (ConnectionError, socket.timeout, TimeoutError, http.client.IncompleteRead, ssl.SSLEOFError))
-            if not transient or attempt + 1 == attempts:
+        except (ConnectionError, subprocess.TimeoutExpired) as exc:
+            if attempt + 1 == attempts:
                 raise InstallError('HTTPS下载失败：' + url.split('?')[0]) from exc
             time.sleep(2 ** attempt)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise InstallError('无法下载或保存发行文件') from exc
 
 
 def fetch_release(directory, arch, version=None):

@@ -78,13 +78,15 @@ class InstallerSafetyTests(unittest.TestCase):
             self.assertEqual(mocked.call_args.args[0], 'https://api.github.com/repos/' + m.REPO + '/releases/latest')
 
     @staticmethod
-    def wire_response(body, length=None):
-        header = b'' if length is None else b'Content-Length: %d\r\n' % length
-        sock = MagicMock()
-        sock.makefile.return_value = io.BytesIO(b'HTTP/1.1 200 OK\r\n' + header + b'\r\n' + body)
-        response = http.client.HTTPResponse(sock)
-        response.begin()
-        return response
+    def curl_responses(*replies):
+        pending = iter(replies)
+
+        def run(args, **kwargs):
+            code, body, status = next(pending)
+            Path(args[args.index('--output') + 1]).write_bytes(body)
+            return m.subprocess.CompletedProcess(args, code, stdout=status)
+
+        return patch.object(m.subprocess, 'run', side_effect=run)
 
     def test_release_transport_restarts_partial_files_without_retrying_checksum_failure(self):
         tag = 'v0.10.0'
@@ -94,15 +96,13 @@ class InstallerSafetyTests(unittest.TestCase):
         metadata = json.dumps({'tag_name': tag, 'html_url': base + 'tag/' + tag,
             'assets': [{'name': name, 'size': size, 'browser_download_url': base + 'download/' + tag + '/' + name}
                        for name, size in [('SHA256SUMS', len(sums)), (asset, 6)]]}).encode()
-        wire = self.wire_response
+        replies = [
+            (18, metadata[:8], b'200\n'), (0, metadata, b'200\n'),
+            (52, b'', b'000\n'), (0, sums, b'200\n'),
+            (0, b'cut', b'200\n'), (0, b'actual', b'200\n'),
+        ]
         with tempfile.TemporaryDirectory() as directory, patch.object(m.time, 'sleep') as sleep, \
-                patch.object(m.urllib.request, 'build_opener') as opener, patch.object(m, 'extract_release') as extract:
-            fetch = opener.return_value.open
-            fetch.side_effect = [
-                wire(metadata[:8], len(metadata)), wire(metadata, len(metadata)),
-                m.urllib.error.URLError(http.client.RemoteDisconnected()), wire(sums, len(sums)),
-                wire(b'cut'), wire(b'actual'),
-            ]
+                self.curl_responses(*replies) as fetch, patch.object(m, 'extract_release') as extract:
             with self.assertRaisesRegex(m.InstallError, 'SHA256校验失败'):
                 m.fetch_release(directory, 'amd64')
             self.assertEqual(fetch.call_count, 6)
@@ -112,36 +112,87 @@ class InstallerSafetyTests(unittest.TestCase):
 
     def test_retries_are_bounded_and_only_for_transient_release_requests(self):
         url = 'https://api.github.com/repos/' + m.REPO + '/releases/latest'
-        for address, failure, count in [
-            (url, TimeoutError(), 3),
-            (url, m.urllib.error.URLError(m.ssl.SSLCertVerificationError()), 1),
-            (url, m.urllib.error.HTTPError(url, 403, 'Forbidden', {}, io.BytesIO()), 1),
-            (url, http.client.IncompleteRead(b''), 3),
-            ('https://api.ipify.org', ConnectionResetError(), 1),
+        for address, code, status, count in [
+            (url, 28, b'000\n', 3),
+            (url, 60, b'000\n', 1),
+            (url, 0, b'403\n', 1),
+            (url, 18, b'200\n', 3),
+            (url, 56, b'000\n', 3),
+            (url, 92, b'200\n', 3),
+            ('https://api.ipify.org', 56, b'000\n', 1),
         ]:
-            with self.subTest(failure=type(failure)), tempfile.TemporaryDirectory() as directory, \
-                    patch.object(m.time, 'sleep') as sleep, patch.object(m.urllib.request, 'build_opener') as opener:
-                opener.return_value.open.side_effect = failure
+            with self.subTest(address=address, code=code), tempfile.TemporaryDirectory() as directory, \
+                    patch.object(m.time, 'sleep') as sleep, self.curl_responses(*([(code, b'', status)] * count)) as fetch:
                 with self.assertRaises(m.InstallError):
                     m.download(address, Path(directory) / 'target', 16)
-                self.assertEqual(opener.return_value.open.call_count, count)
+                self.assertEqual(fetch.call_count, count)
                 self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2][:count - 1])
                 self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_download_rejects_oversize_and_preserves_existing_files(self):
         url = 'https://api.github.com/repos/' + m.REPO + '/releases/latest'
         with tempfile.TemporaryDirectory() as directory, patch.object(m.time, 'sleep') as sleep, \
-                patch.object(m.urllib.request, 'build_opener') as opener:
+                self.curl_responses((63, b'', b'200\n'), (0, b'oversize', b'200\n'), (0, b'ok', b'200\n')):
             dst = Path(directory) / 'target'
             dst.write_bytes(b'original')
-            opener.return_value.open.side_effect = [self.wire_response(b'oversize'), self.wire_response(b'ok')]
-            with self.assertRaisesRegex(m.InstallError, '大小限制'):
-                m.download(url, dst, 3)
+            for _ in range(2):
+                with self.assertRaisesRegex(m.InstallError, '大小限制'):
+                    m.download(url, dst, 3)
             with self.assertRaises(m.InstallError):
                 m.download(url, dst, 3)
             sleep.assert_not_called()
             self.assertEqual(dst.read_bytes(), b'original')
             self.assertEqual(list(Path(directory).iterdir()), [dst])
+
+    def test_asset_redirect_is_checked_before_following_and_kept_out_of_argv(self):
+        url = f'https://github.com/{m.REPO}/releases/download/v0.10.0/SHA256SUMS'
+        location = b'https://release-assets.githubusercontent.com/example?part=1&test=2'
+        with tempfile.TemporaryDirectory() as directory, \
+                self.curl_responses((0, b'go', b'302\n' + location), (0, b'ok', b'200\n')) as fetch:
+            dst = Path(directory) / 'target'
+            m.download(url, dst, 64, expected_size=2)
+            self.assertEqual(dst.read_bytes(), b'ok')
+            self.assertEqual(fetch.call_count, 2)
+            for call, address in zip(fetch.call_args_list, (url.encode(), location)):
+                args = call.args[0]
+                self.assertEqual(args[1], '-q')
+                self.assertIn('--globoff', args)
+                self.assertEqual(args[args.index('--proto') + 1], '=https')
+                self.assertEqual(args[args.index('--max-filesize') + 1], '64')
+                self.assertEqual(args[args.index('--noproxy') + 1], '*')
+                self.assertNotIn('-L', args)
+                self.assertNotIn('--location', args)
+                self.assertNotIn(address.decode(), ' '.join(map(str, args)))
+                self.assertIn(address, call.kwargs['input'])
+
+    def test_bad_redirect_stops_before_next_request(self):
+        url = f'https://github.com/{m.REPO}/releases/download/v0.10.0/SHA256SUMS'
+        for location in [
+            b'http://release-assets.githubusercontent.com/example',
+            b'https://release-assets.githubusercontent.com.example.org/file',
+            b'https://github.com/elsewhere/repo/releases/download/v0.10.0/file',
+            f'https://github.com/{m.REPO}/releases/download/%2e%2e/file'.encode(),
+            b'https://release-assets.githubusercontent.com:8080/file',
+            b'https://example.org@release-assets.githubusercontent.com/file',
+            b'https://release-assets.githubusercontent.com/file"\nlocation',
+        ]:
+            with self.subTest(location=location), tempfile.TemporaryDirectory() as directory, \
+                    self.curl_responses((0, b'', b'302\n' + location)) as fetch:
+                with self.assertRaises(m.InstallError):
+                    m.download(url, Path(directory) / 'target', 64)
+                self.assertEqual(fetch.call_count, 1)
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_redirect_limit_and_no_redirect_for_address_discovery(self):
+        github = f'https://github.com/{m.REPO}/releases/download/v0.10.0/SHA256SUMS'
+        redirect = (0, b'', b'302\nhttps://release-assets.githubusercontent.com/example')
+        for url, count in [(github, 6), ('https://api.ipify.org', 1)]:
+            with self.subTest(url=url), tempfile.TemporaryDirectory() as directory, \
+                    self.curl_responses(*([redirect] * count)) as fetch:
+                with self.assertRaises(m.InstallError):
+                    m.download(url, Path(directory) / 'target', 64)
+                self.assertEqual(fetch.call_count, count)
+                self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_latest_rejects_unknown_repo_and_non_semver_before_asset_download(self):
         for tag, repo in (('v0.9.0;id', m.REPO), ('v0.9.0-rc1', m.REPO), ('v0.9.0', 'attacker/repo')):

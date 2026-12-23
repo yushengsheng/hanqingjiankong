@@ -7,12 +7,15 @@ No user services, firewall, SSH, Docker, npm or Go are changed/installed.
 Install dependencies may run distro package maintainer scripts; existing Nginx
 configuration is never replaced and the installer itself never restarts Nginx.
 
-Root entry points download the entire **v0.10.1-tagged** manager before invoking
+Root entry points download the entire **v0.10.2-tagged** manager before invoking
 Python in isolated mode. If that tag is not public yet, they fail before changes.
 The fixed repository is `yushengsheng/hanqingjiankong`; archive and checksum URLs
 come only from a validated latest/tag GitHub release in that repository.
-`--version v0.10.1` chooses a fixed release; otherwise latest must be stable semver.
+`--version v0.10.2` chooses a fixed release; otherwise latest must be stable semver.
 The manager has no environment-based URL/root/runner/checksum override.
+It calls system curl once per HTTPS hop and checks each destination before
+connecting. A file size limit also applies to responses without Content-Length.
+Only interrupted GitHub transfers are retried, up to three attempts in total.
 
 ## Local tests and real binaries
 
@@ -20,7 +23,7 @@ The manager has no environment-based URL/root/runner/checksum override.
 python3 -m unittest discover -s tests -p test_install_manager.py
 python3 -O -m unittest discover -s tests -p test_install_manager.py
 bash -n install.sh update.sh uninstall.sh
-python3 scripts/package_release.py --version v0.10.1 --go /absolute/path/to/go --output /new/output/directory
+python3 scripts/package_release.py --version v0.10.2 --go /absolute/path/to/go --output /new/output/directory
 ```
 
 The unittest lifecycle fixtures are synthetic and run **no** system commands.

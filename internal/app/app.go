@@ -15,7 +15,7 @@ import (
 	"marketwatch/internal/webpanel"
 )
 
-var Version = "v0.10.1"
+var Version = "v0.10.2"
 
 // Run is the command entry point. It never installs services or makes test calls.
 func Run(ctx context.Context, args []string, out, errOut io.Writer) int {

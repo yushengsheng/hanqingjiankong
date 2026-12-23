@@ -126,7 +126,7 @@ export GOTOOLCHAIN=local
 mkdir -p "$project_root/bin"
 "$python" scripts/build_frontend.py
 CGO_ENABLED=0 go build -buildvcs=false -gcflags='all=-N -l' \
-  -ldflags='-X marketwatch/internal/app.Version=v0.10.1-dev' \
+  -ldflags='-X marketwatch/internal/app.Version=v0.10.2-dev' \
   -o "$binary" ./cmd/market-watch
 [[ "$mode" == build ]] && exit 0
 

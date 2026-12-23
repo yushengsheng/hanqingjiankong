@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build fixed allowlisted Linux release assets (build host only; never installer).
 
-Example: python3 scripts/package_release.py --version v0.10.1 --go /path/to/go --output /path/to/releases
+Example: python3 scripts/package_release.py --version v0.10.2 --go /path/to/go --output /path/to/releases
 """
 import argparse
 from contextlib import ExitStack

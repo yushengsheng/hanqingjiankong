@@ -2,7 +2,7 @@
 
 行情监控提供币安数字货币和美股报价，支持逐标的警报、Webhook 和 Telegram 同步。Go 服务内置中文网页，使用 SQLite 保存行情和通知记录。
 
-**v0.10.1** 仅监控自选标的。下方一键安装命令下载 GitHub 上的已发布版本。详见[一键安装使用指南](docs/一键安装使用指南.md)和[版本与构建记录](docs/VERSION.md)。
+**v0.10.2** 仅监控自选标的。下方一键安装命令下载 GitHub 上的已发布版本。详见[一键安装使用指南](docs/一键安装使用指南.md)和[版本与构建记录](docs/VERSION.md)。
 
 > **从 v0.9.1 或更早的版本升级前，请先备份并核对配置。** 新版使用逐标的警报和具名 Webhook，不会自动转换旧共享策略、券商接口或已保存的旧面板设置。请先阅读[升级注意事项](docs/一键安装使用指南.md)，对照[新版配置示例](config.example.yaml)核对。
 
@@ -64,7 +64,7 @@ bash -c 'f=$(mktemp) && trap "rm -f \"$f\"" EXIT && curl -fsSL https://raw.githu
 python3 scripts/build_frontend.py --check
 mkdir -p bin
 CGO_ENABLED=0 go build -trimpath -buildvcs=false \
-  -ldflags='-s -w -X marketwatch/internal/app.Version=v0.10.1' \
+  -ldflags='-s -w -X marketwatch/internal/app.Version=v0.10.2' \
   -o bin/market-watch ./cmd/market-watch
 ./bin/market-watch --version
 ./bin/market-watch --config config.example.yaml --check
