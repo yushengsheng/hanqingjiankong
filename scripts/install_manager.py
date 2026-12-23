@@ -201,7 +201,7 @@ def download(url, target, limit, *, expected_size=None):
     require(parsed.scheme == 'https' and parsed.hostname in ('github.com', 'api.github.com', 'api.ipify.org'), '禁止自定义下载源')
     # Explicit no cookie jar, no .netrc, no user proxy environment.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), SafeRedirect())
-    request = urllib.request.Request(url, headers={'User-Agent': 'market-watch-installer/0.10.0', 'Accept': 'application/json' if parsed.hostname == 'api.github.com' else '*/*'})
+    request = urllib.request.Request(url, headers={'User-Agent': 'market-watch-installer/0.10.1', 'Accept': 'application/json' if parsed.hostname == 'api.github.com' else '*/*'})
     if expected_size is not None:
         require(type(expected_size) is int and 0 < expected_size <= limit, '发行文件大小无效')
     attempts = 3 if parsed.hostname in ('github.com', 'api.github.com') else 1

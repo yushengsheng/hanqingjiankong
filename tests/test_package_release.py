@@ -1,6 +1,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
 import shutil
 import sys
 import tarfile
@@ -17,6 +18,18 @@ SPEC.loader.exec_module(release)
 
 
 class PackageReleaseTests(unittest.TestCase):
+    def test_entry_points_pin_the_application_release(self):
+        root = release.ROOT
+        source = (root / 'internal/app/app.go').read_text()
+        tag = re.search(r'^var Version = "(v[0-9.]+)"$', source, re.MULTILINE).group(1)
+        release.manager.validate_version(tag)
+        url = f'https://raw.githubusercontent.com/{release.manager.REPO}/{tag}/scripts/install_manager.py'
+        for name, action in [('install', 'install'), ('update', 'upgrade'), ('uninstall', 'uninstall')]:
+            wrapper = (root / (name + '.sh')).read_text()
+            self.assertIn(url, wrapper)
+            self.assertIn(f'python3 -I "$tmp" {action} ', wrapper)
+        self.assertIn('Version=' + tag + '-dev', (root / 'scripts/dev.sh').read_text())
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

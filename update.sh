@@ -9,7 +9,7 @@ done
 command -v python3 >/dev/null || { printf '%s\n' '请先安装python3' >&2; exit 1; }
 tmp=$(mktemp /var/tmp/market-watch-manager.XXXXXXXX.py)
 trap 'rm -f -- "$tmp"' EXIT HUP INT TERM
-curl -q --proxy '' --noproxy '*' --fail --silent --show-error --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --max-filesize 262144 --output "$tmp" 'https://raw.githubusercontent.com/yushengsheng/hanqingjiankong/v0.10.0/scripts/install_manager.py'
+curl -q --proxy '' --noproxy '*' --fail --silent --show-error --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --max-filesize 262144 --output "$tmp" 'https://raw.githubusercontent.com/yushengsheng/hanqingjiankong/v0.10.1/scripts/install_manager.py'
 [ -s "$tmp" ] || { printf '%s\n' '下载为空；未执行任何升级命令' >&2; exit 1; }
 chmod 600 "$tmp"
 python3 -I "$tmp" upgrade "$@"

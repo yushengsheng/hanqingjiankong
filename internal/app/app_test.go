@@ -31,7 +31,7 @@ alerts:
 
 func TestVersionReportsObservationWorkbenchRelease(t *testing.T) {
 	var out, errs bytes.Buffer
-	if code := Run(context.Background(), []string{"--version"}, &out, &errs); code != 0 || out.String() != "v0.10.0\n" {
+	if code := Run(context.Background(), []string{"--version"}, &out, &errs); code != 0 || out.String() != "v0.10.1\n" {
 		t.Fatalf("version code=%d out=%q err=%q", code, out.String(), errs.String())
 	}
 }
