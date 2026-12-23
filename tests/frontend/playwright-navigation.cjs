@@ -9,22 +9,20 @@ async function activate(locator, action) {
 }
 
 async function openMenu(page, action = 'click') {
-  const compact = page.viewportSize().width <= 900;
   const toggle = page.locator('#menu-toggle');
-  assert.equal(await toggle.isVisible(), compact);
-  if (compact) {
-    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
-    await activate(toggle, action);
-    assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
-  }
-  await page.locator('nav.section-nav').waitFor();
-  return compact;
+  const nav = page.locator('nav.section-nav');
+  assert.ok(await toggle.isVisible());
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+  assert.ok(await nav.isHidden());
+  await activate(toggle, action);
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  await nav.waitFor();
 }
 
 async function navigate(page, name, action = 'click') {
   const closeManager = page.locator('#close-template-manager');
   if (await closeManager.isVisible()) await activate(closeManager, action);
-  const compact = await openMenu(page, action);
+  await openMenu(page, action);
   const view = name === 'strategies' ? 'alerts' : name === 'diagnostics' ? 'status' : name;
   const direct = view === 'monitor' || view === 'black-friday';
   const top = page.locator(direct ? '#tab-' + view : ['alerts', 'history'].includes(view) ? '#nav-alerts' : '#nav-settings');
@@ -39,8 +37,8 @@ async function navigate(page, name, action = 'click') {
   assert.equal(await page.locator('nav.section-nav [aria-current="page"]').count(), 1);
   const target = await button.getAttribute('aria-controls');
   assert.ok(target && await page.locator('#' + target).isVisible(), 'navigation must reveal the linked section: ' + name);
-  if (compact) assert.equal(await page.locator('#menu-toggle').getAttribute('aria-expanded'), 'false');
-  else assert.ok(await top.isVisible(), 'desktop navigation must remain visible');
+  assert.equal(await page.locator('#menu-toggle').getAttribute('aria-expanded'), 'false');
+  assert.ok(await page.locator('nav.section-nav').isHidden());
   assert.ok(await page.locator('#refresh-status').isVisible(), 'status refresh must be available on every page');
   if (name === 'strategies') {
     await activate(page.locator('#tab-strategies'), action);

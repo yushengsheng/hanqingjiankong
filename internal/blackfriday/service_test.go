@@ -15,13 +15,17 @@ import (
 
 func TestOneCheckPerBeijingDay(t *testing.T) {
 	morning := time.Date(2026, 12, 1, 9, 0, 0, 0, beijing)
-	due := morning.Add(2 * time.Hour)
+	due := time.Date(2026, 12, 1, 18, 0, 0, 0, beijing)
 	yesterday := due.AddDate(0, 0, -1)
+	tomorrow := due.AddDate(0, 0, 1)
 	for _, tc := range []struct{ now, last, want time.Time }{
 		{morning, time.Time{}, morning}, {morning, yesterday, due},
 		{morning, yesterday.AddDate(0, 0, -1), morning},
+		{morning.Add(2 * time.Hour), yesterday, due},
+		{due.Add(-time.Second), yesterday, due},
 		{due, yesterday, due}, {due.Add(time.Hour), yesterday, due.Add(time.Hour)},
-		{due, morning, due.AddDate(0, 0, 1)}, {due.Add(12 * time.Hour), due, due.AddDate(0, 0, 1)},
+		{due, morning, tomorrow}, {due.Add(time.Second), due, tomorrow},
+		{due.Add(6 * time.Hour), due, tomorrow}, {tomorrow.Add(time.Second), due, tomorrow.Add(time.Second)},
 	} {
 		if got := nextCheck(tc.now.UTC(), tc.last.UTC()); !got.Equal(tc.want) {
 			t.Fatalf("%v after %v: %v", tc.now, tc.last, got)

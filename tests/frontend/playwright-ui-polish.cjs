@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { chromium } = require('playwright-core');
-const { navigate } = require('./playwright-navigation.cjs');
+const { navigate, openMenu } = require('./playwright-navigation.cjs');
 
 const assets = path.resolve(__dirname, '../../internal/webpanel/assets');
 const out = path.resolve(process.env.MW_POLISH_OUT || path.join(__dirname, 'evidence-ui-polish'));
@@ -248,22 +248,30 @@ test('external links keep navigation and status usable with many entries', async
   const f = await fixture(t, { width: 901, colorScheme: 'light', touch: false }), p = f.page;
   f.stored.external_links.items = Array.from({ length: 12 }, (_, n) => ({ name: '市场资讯 ' + (n + 1), url: 'https://fixture.test/' + n }));
   await p.goto('https://polish.fixture.test/'); await ready(f);
-  await shot(f, result, 'narrow');
   const custom = p.locator('#custom-nav-links a');
   assert.equal(await custom.count(), 12);
-  assert.ok(await custom.first().evaluate(a => a.parentElement.clientWidth >= 60));
-  await p.click('#next-links');
-  assert.ok(await p.locator('#custom-nav-links').evaluate(menu => menu.scrollLeft > 0));
-  await p.click('#prev-links');
-  await custom.last().focus();
-  await p.click('#add-nav-link');
-  assert.ok(await p.isVisible('#links-panel'));
-  await p.setViewportSize({ width: 320, height: 600 });
-  await p.click('#menu-toggle');
-  await custom.last().scrollIntoViewIfNeeded();
-  await shot(f, result, 'phone');
-  await p.click('#add-nav-link');
-  assert.equal(await p.getAttribute('#menu-toggle', 'aria-expanded'), 'false');
+  const menu = p.locator('#navigation-slot');
+  for (const width of [901, 320]) {
+    await p.setViewportSize({ width, height: 600 });
+    await openMenu(p);
+    assert.ok(await p.isVisible('#refresh-status'));
+    assert.ok(await custom.first().evaluate(a => a.clientWidth >= 60));
+    assert.ok(await menu.evaluate(el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth));
+    await custom.last().focus();
+    await custom.last().scrollIntoViewIfNeeded();
+    assert.ok(await menu.evaluate(el => el.scrollTop > 0), 'long menus must scroll vertically');
+    await shot(f, result, width === 320 ? 'phone' : 'narrow');
+    await p.click('#menu-toggle');
+    await openMenu(p);
+    assert.ok(await menu.evaluate(el => {
+      const current = el.querySelector('[aria-current="page"]').getBoundingClientRect();
+      const slot = el.getBoundingClientRect();
+      return current.top >= slot.top && current.bottom <= slot.bottom;
+    }), 'reopening must reveal the active section');
+    await p.click('#add-nav-link');
+    assert.ok(await p.isVisible('#links-panel'));
+    assert.equal(await p.getAttribute('#menu-toggle', 'aria-expanded'), 'false');
+  }
   await checked(f, result);
 });
 
@@ -282,6 +290,7 @@ test('external links can be added and renamed on desktop, reopened and removed o
     assert.deepEqual(f.stored.external_links.items, items);
   }
   async function openEditor() {
+    await openMenu(p);
     await p.click('#add-nav-link');
     await p.locator('#links-panel').waitFor();
     assert.equal(await p.getAttribute('#tab-links', 'aria-current'), 'page');
@@ -305,7 +314,7 @@ test('external links can be added and renamed on desktop, reopened and removed o
   await p.reload(); await ready(f);
   await checkLinks(revised);
   await p.setViewportSize({ width: 320, height: 800 });
-  await p.click('#menu-toggle');
+  await openMenu(p);
   const custom = links.filter({ hasText: revised.name });
   await custom.waitFor();
   const addLink = p.locator('#add-nav-link');
@@ -320,7 +329,6 @@ test('external links can be added and renamed on desktop, reopened and removed o
   await p.waitForURL(revised.url);
   assert.equal(f.context.pages().length, 1);
   await p.goto('https://polish.fixture.test/'); await ready(f);
-  await p.click('#menu-toggle');
   await openEditor();
   await shot(f, result, 'phone-editor');
   const remove = p.locator('#custom-link-list [data-delete-link]');

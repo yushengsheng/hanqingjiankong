@@ -1,16 +1,5 @@
   let editingLink = -1;
 
-  function syncLinkArrows() {
-    const strip = $('#nav-link-strip'), menu = $('#custom-nav-links');
-    if (!strip) return;
-    const prev = $('#prev-links'), next = $('#next-links');
-    prev.hidden = next.hidden = !strip.clientWidth || menu.scrollWidth <= strip.clientWidth + 1;
-    prev.disabled = menu.scrollLeft < 1;
-    next.disabled = menu.scrollLeft + menu.clientWidth >= menu.scrollWidth - 1;
-  }
-
-  if (window.ResizeObserver) new ResizeObserver(syncLinkArrows).observe($('#navigation-slot'));
-
   function linkDraftDirty() {
     if (!state.externalLinks) return false;
     const saved = state.externalLinks.items[editingLink];
@@ -71,7 +60,6 @@
       });
       list.append(row);
     });
-    syncLinkArrows();
   }
 
   function editLink(index) {
@@ -84,7 +72,6 @@
 
   async function saveExternalLinks(items, success) {
     if ($('#link-fields').disabled) return;
-    const adding = items.length > state.externalLinks.items.length;
     const epoch = state.epoch;
     state.pending = 'links';
     updateFormState();
@@ -93,11 +80,7 @@
       const data = await api('/api/external-links', { method: 'POST', body: { revision: state.externalLinks.revision, items } });
       if (state.epoch !== epoch) return;
       applyExternalLinks(data);
-      if (state.externalLinks) {
-        message($('#link-message'), success, 'success');
-        const menu = $('#custom-nav-links');
-        if (adding) menu.scrollLeft = menu.scrollWidth;
-      }
+      if (state.externalLinks) message($('#link-message'), success, 'success');
     } catch (error) {
       if (state.epoch !== epoch) return;
       if (error.status === 401) showLogin('登录已过期，请重新登录。', 'error');
@@ -111,10 +94,6 @@
   }
 
   function mountExternalLinks(navigate) {
-    const menu = $('#custom-nav-links');
-    menu.addEventListener('scroll', syncLinkArrows);
-    $('#prev-links').addEventListener('click', () => { menu.scrollLeft -= menu.clientWidth; });
-    $('#next-links').addEventListener('click', () => { menu.scrollLeft += menu.clientWidth; });
     linkDetails($('#built-in-link'), $('.section-nav > a').cloneNode(true));
     $('#add-nav-link').addEventListener('click', () => {
       navigate('links');

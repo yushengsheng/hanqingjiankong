@@ -86,9 +86,13 @@ const stats = samplesMs => { const values = [...samplesMs].sort((a,b)=>a-b); ret
     }, data.status);
     // MW_PERF_ASSETS can point at an older build with both disclosures on the watch page.
     const separatePages = await page.locator('#tab-status').count() > 0;
+    async function selectTop(selector) {
+      const button = page.locator(selector);
+      if (await button.isHidden()) await page.click('#menu-toggle');
+      await button.click();
+    }
     async function openStatus() {
-      const settings = page.locator('#nav-settings');
-      if (await settings.count()) await settings.click();
+      if (await page.locator('#nav-settings').count()) await selectTop('#nav-settings');
       const menu = page.locator('#system-menu:not([open]) > summary');
       if (await menu.count()) await menu.click();
       await page.locator('#tab-status').click();
@@ -100,8 +104,7 @@ const stats = samplesMs => { const values = [...samplesMs].sort((a,b)=>a-b); ret
     polls.results = await sample('#result-list', 'none');
     polls.oneChanged = await sample('#result-list', 'one');
     polls.allChanged = await sample('#result-list', 'all');
-    const alerts = page.locator('#nav-alerts');
-    if (await alerts.count()) await alerts.click();
+    if (await page.locator('#nav-alerts').count()) await selectTop('#nav-alerts');
     await page.locator(separatePages ? '#tab-history' : '#alert-history-details > summary').click();
     await page.waitForFunction(() => document.querySelectorAll('#alert-history-list .history-card').length === 50);
     polls.history = await sample('#alert-history-list', 'none');
@@ -122,9 +125,9 @@ const stats = samplesMs => { const values = [...samplesMs].sort((a,b)=>a-b); ret
     else await page.waitForTimeout(30);
     nativeDetails.closedResultCards = await page.locator('#result-list .result-card').count();
     nativeDetails.closedHistoryCards = await page.locator('#alert-history-list .history-card').count();
-    await page.click('#tab-monitor');
+    await selectTop('#tab-monitor');
     await page.click('[data-market-switch="alpaca"]');
-    await page.click('#nav-settings');
+    await selectTop('#nav-settings');
     polls.hiddenStocks = await sample('#watch-table tbody', 'none');
     if (unknown.length || errors.length) throw new Error('Unexpected fixture request or browser exception');
     console.log(JSON.stringify({ environment: 'Real Chrome isolated synthetic 1440x900 DOM; synchronous status rendering, excludes HTTP and paint latency', browser: browser.version(),

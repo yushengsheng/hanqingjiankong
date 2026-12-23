@@ -75,7 +75,7 @@ test('workspace navigation and manual refresh use only read-only routes and requ
   }
 });
 
-test('compact menu restores focus on Escape and closes after a destination is selected', async t => {
+test('navigation restores focus on Escape and closes after a destination is selected', async t => {
   const { $, w } = await boot(t, panelStatus());
   const menu = $('#menu-toggle');
   menu.click();
@@ -85,8 +85,17 @@ test('compact menu restores focus on Escape and closes after a destination is se
   assert.equal(menu.getAttribute('aria-expanded'), 'false');
   assert.equal(w.document.activeElement, menu);
   menu.click();
-  $('#tab-runtime').click();
+  $('#nav-settings').click();
   assert.equal(menu.getAttribute('aria-expanded'), 'false');
+  assert.equal(w.document.activeElement, $('.page-heading h1'));
+  menu.click();
+  assert.equal(w.document.activeElement, $('#nav-settings'));
+  $('.topbar .brand').focus();
+  assert.equal(menu.getAttribute('aria-expanded'), 'false');
+  menu.click();
+  $('.topbar').click();
+  assert.equal(menu.getAttribute('aria-expanded'), 'false');
+  $('#tab-runtime').click();
   assert.equal($('#runtime-section').closest('[hidden]'), null);
   assert.equal(w.document.activeElement, $('.page-heading h1'));
 });

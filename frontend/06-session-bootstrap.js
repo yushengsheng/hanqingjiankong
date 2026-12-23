@@ -185,19 +185,26 @@
   });
   $('#retry-settings').addEventListener('click', () => reloadSettings(false));
   const menuToggle = $('#menu-toggle');
+  const navigationSlot = $('#navigation-slot');
+  function inNavigation(target) {
+    return menuToggle.contains(target) || navigationSlot.contains(target);
+  }
   function closeNavigation() {
     menuToggle.setAttribute('aria-expanded', 'false');
   }
   menuToggle.addEventListener('click', () => {
-    const opening = menuToggle.getAttribute('aria-expanded') !== 'true';
-    menuToggle.setAttribute('aria-expanded', String(opening));
-    const current = $('.section-nav [aria-current]');
-    if (opening && current) {
-      current.focus({ preventScroll: true });
+    if (menuToggle.getAttribute('aria-expanded') === 'true') return closeNavigation();
+    menuToggle.setAttribute('aria-expanded', 'true');
+    navigationSlot.scrollTop = 0;
+    const current = navigationSlot.querySelector('[aria-current]');
+    current?.focus({ preventScroll: true });
+    if (current && current.offsetTop + current.offsetHeight > navigationSlot.clientHeight) {
+      navigationSlot.scrollTop = current.offsetTop;
     }
   });
   document.addEventListener('click', event => {
-    if (!event.target.closest('.topbar')) closeNavigation();
+    if (menuToggle.getAttribute('aria-expanded') === 'true' &&
+        (!inNavigation(event.target) || event.target.closest('a'))) closeNavigation();
   });
   $('.topbar').addEventListener('keydown', event => {
     if (event.key === 'Escape' && menuToggle.getAttribute('aria-expanded') === 'true') {
@@ -206,9 +213,8 @@
     }
   });
   $('.topbar').addEventListener('focusout', event => {
-    if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) closeNavigation();
+    if (event.relatedTarget && !inNavigation(event.relatedTarget)) closeNavigation();
   });
-  window.matchMedia?.('(max-width: 900px)').addEventListener('change', closeNavigation);
   document.addEventListener('keydown', event => {
     if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey || event.target.closest('input,textarea,select,[contenteditable]') ||
         state.tab !== 'monitor' || !state.authenticated || state.alertEditor || $('#settings-form')?.inert) return;

@@ -83,8 +83,8 @@ func dailyFeeds(now time.Time) []feed {
 // must not issue another round of requests, even if a source was unavailable.
 func nextCheck(now, checked time.Time) time.Time {
 	now, checked = now.In(beijing), checked.In(beijing)
-	today := time.Date(now.Year(), now.Month(), now.Day(), 11, 0, 0, 0, beijing)
-	start := today.Add(-11 * time.Hour)
+	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, beijing)
+	today := start.Add(18 * time.Hour)
 	if !checked.Before(start) {
 		return today.AddDate(0, 0, 1)
 	}

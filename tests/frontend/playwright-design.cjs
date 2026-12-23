@@ -118,19 +118,27 @@ for (const width of [1280, 901, 900, 390, 320]) {
       assert.equal(await p.locator('#runtime-toggle').count(), 0);
       assert.equal(await p.locator('#tab-monitor').getAttribute('aria-current'), 'page');
       if (width === 320) await text200(p);
-      const compact = await openMenu(p, 'keyboard');
+      await openMenu(p, 'keyboard');
       assert.deepEqual(await p.locator('nav.section-nav button:visible').allTextContents().then(names => names.map(s => s.trim())), ['行情', '警报中心', '设置', '黑色星期五', '添加链接']);
       assert.equal(await p.locator('#tab-black-friday + a').textContent(), '方程式新闻');
       for (const name of ['alerts', 'history', 'strategies', 'connections', 'runtime', 'links', 'status']) {
         assert.equal(await p.locator('#tab-' + name).isVisible(), false, name + ' must be nested');
       }
-      if (compact) {
-        assert.ok((await menu.boundingBox())?.height >= 44, 'menu touch target must be at least 44px tall');
-        await p.locator('#tab-monitor').focus();
-        await p.keyboard.press('Escape');
-        assert.equal(await menu.getAttribute('aria-expanded'), 'false');
-        assert.ok(await menu.evaluate(el => el === document.activeElement));
-      }
+      const buttonBox = await menu.boundingBox();
+      const brand = p.locator('.topbar .brand');
+      assert.ok(buttonBox.height >= 44 && buttonBox.width >= 44, 'menu needs a 44px touch target');
+      assert.ok(buttonBox.x + buttonBox.width <= (await brand.boundingBox()).x, 'menu must precede the brand');
+      const rows = await p.locator('.section-nav > :is(button, a)').evaluateAll(links => links.map(link => link.getBoundingClientRect().toJSON()));
+      assert.ok(rows[0].y >= buttonBox.y + buttonBox.height, 'navigation opens below the menu button');
+      assert.ok(rows.every((row, i) => !i || row.y >= rows[i - 1].bottom), 'navigation must stack vertically');
+      await p.locator('#tab-monitor').focus();
+      await p.keyboard.press('Escape');
+      assert.equal(await menu.getAttribute('aria-expanded'), 'false');
+      assert.ok(await menu.evaluate(el => el === document.activeElement));
+      await openMenu(p);
+      await brand.click();
+      assert.equal(await menu.getAttribute('aria-expanded'), 'false');
+      assert.ok(await p.locator('nav.section-nav').isHidden());
       await navigate(p, 'alerts', 'keyboard');
       for (const name of ['alerts', 'history', 'strategies']) {
         assert.ok(await p.locator('#tab-' + name).isVisible(), name + ' must be accessible from alerts');
