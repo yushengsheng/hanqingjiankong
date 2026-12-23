@@ -9,17 +9,12 @@ import (
 )
 
 func TestEquitySourceConfigDefaultsAndModernRoundTrip(t *testing.T) {
-	legacy, err := Parse([]byte(symbolAlertsYAML))
+	defaults, err := Parse([]byte(symbolAlertsYAML))
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := reflect.ValueOf(legacy).FieldByName("EquitySource")
-	if !source.IsValid() || source.String() != "alpaca" {
-		t.Fatal("legacy config must default equity_source to alpaca")
-	}
-	futures := reflect.ValueOf(legacy.Binance).FieldByName("FuturesURL")
-	if !futures.IsValid() || futures.String() != "https://fapi.binance.com" {
-		t.Fatal("missing default futures URL")
+	if defaults.EquitySource != "binance_stocks" || defaults.Binance.FuturesURL != "https://fapi.binance.com" {
+		t.Fatal("missing Binance stock or futures source defaults")
 	}
 	cfg, err := Parse([]byte("equity_source: binance_futures\nbinance:\n  futures_url: http://127.0.0.1:1234\n" + symbolAlertsYAML))
 	if err != nil {
@@ -44,10 +39,10 @@ func TestEquitySourceConfigDefaultsAndModernRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	(*copied.Alerts)[0].Strategies[0].Threshold = 99
+	copied.Alerts[0].Strategies[0].Threshold = 99
 	copied.Endpoints[0].Name = "different"
 	copied.Markets.Binance.Symbols[0] = "OTHER"
-	if (*cfg.Alerts)[0].Strategies[0].Threshold != 5 || cfg.Endpoints[0].Name == "different" || cfg.Markets.Binance.Symbols[0] != "BTCUSDT" {
+	if cfg.Alerts[0].Strategies[0].Threshold != 5 || cfg.Endpoints[0].Name == "different" || cfg.Markets.Binance.Symbols[0] != "BTCUSDT" {
 		t.Fatal("modern config aliases input")
 	}
 }
@@ -58,14 +53,14 @@ func TestEquitySourceConfigStrictValuesAndNoSymbolMigration(t *testing.T) {
 			t.Fatalf("accepted %q", prefix)
 		}
 	}
-	cfg, err := Parse([]byte("equity_source: binance_futures\nmarkets:\n  alpaca:\n    symbols: [QQQUSDT]\n    strategies: []\nalerts: []\n"))
+	cfg, err := Parse([]byte("equity_source: binance_futures\nmarkets:\n  alpaca:\n    symbols: [QQQUSDT]\nalerts: []\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.Markets.Alpaca.Symbols[0] != "QQQUSDT" {
 		t.Fatal("persisted symbol silently migrated")
 	}
-	if _, err := Parse([]byte("equity_source: binance_futures\nmarkets:\n  alpaca:\n    symbols: [qqq/usdt]\n    strategies: []\nalerts: []\n")); err == nil {
+	if _, err := Parse([]byte("equity_source: binance_futures\nmarkets:\n  alpaca:\n    symbols: [qqq/usdt]\nalerts: []\n")); err == nil {
 		t.Fatal("YAML unexpectedly normalizes API aliases")
 	}
 	cfg.EquitySource = "unknown"

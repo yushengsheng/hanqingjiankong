@@ -15,9 +15,8 @@
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if (!enabled || !token || busy) return;
-    const length = new TextEncoder().encode(password.value).length;
-    if (!/^[A-Za-z0-9_-]{1,40}$/.test(username.value) || length < 16 || length > 256 || password.value !== confirm.value) {
-      message.textContent = '请检查用户名；密码需16至256字节，两次输入必须一致。';
+    if (!username.value || !password.value || password.value !== confirm.value) {
+      message.textContent = '请输入用户名和密码，并确保两次密码一致。';
       return;
     }
     busy = true;

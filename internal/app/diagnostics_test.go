@@ -4,19 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"marketwatch/internal/config"
-	"marketwatch/internal/store"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"marketwatch/internal/config"
+	"marketwatch/internal/store"
 )
 
 func TestDiagnosticsReportsRunningBuildVersion(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
 	previous := Version
 	Version = "fixture-v0.8.12"
 	t.Cleanup(func() { Version = previous })
@@ -27,16 +26,7 @@ func TestDiagnosticsReportsRunningBuildVersion(t *testing.T) {
 }
 
 func TestDiagnosticsLoopbackServeWiring(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
 	f := lifecycleFixture(t)
-	loginData, err := os.ReadFile(filepath.Join(filepath.Dir(f.authPath), "login.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var credentials struct{ Username, Password string }
-	if err = json.Unmarshal(loginData, &credentials); err != nil {
-		t.Fatal(err)
-	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +37,7 @@ func TestDiagnosticsLoopbackServeWiring(t *testing.T) {
 	done := make(chan int, 1)
 	logs := make(webLogLines, 64)
 	go func() {
-		done <- serveWeb(ctx, f.cfg, nil, f.configPath, f.statePath, f.authPath, "", "", address, io.Discard, logs, true)
+		done <- serveWeb(ctx, f.cfg, nil, f.configPath, f.statePath, f.authPath, "", "", address, io.Discard, logs, true, f.authPath+".setup")
 	}()
 	defer func() {
 		cancel()
@@ -72,7 +62,7 @@ func TestDiagnosticsLoopbackServeWiring(t *testing.T) {
 			t.Fatal("server not ready")
 		}
 	}
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := &http.Client{Timeout: 5 * time.Second}
 	call := func(method, path, body string, cookie *http.Cookie) (int, []byte, []*http.Cookie) {
 		t.Helper()
 		r, err := http.NewRequestWithContext(ctx, method, "http://"+address+path, strings.NewReader(body))
@@ -102,7 +92,7 @@ func TestDiagnosticsLoopbackServeWiring(t *testing.T) {
 	if code, _, _ := call("GET", "/api/diagnostics", "", nil); code != 401 {
 		t.Fatalf("anonymous %d", code)
 	}
-	body, _ := json.Marshal(map[string]string{"username": credentials.Username, "password": credentials.Password})
+	body, _ := json.Marshal(map[string]string{"username": f.username, "password": f.password})
 	code, _, cookies := call("POST", "/api/login", string(body), nil)
 	if code != 200 || len(cookies) != 1 {
 		t.Fatal("temporary login failed")
@@ -122,14 +112,13 @@ func TestDiagnosticsLoopbackServeWiring(t *testing.T) {
 	if err = json.Unmarshal(data, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if doc.Version != Version || !doc.Webhook.Available || doc.Telegram.Available || doc.Telegram.Error != "unavailable" || doc.Telegram.Counts != nil || strings.Contains(string(data), f.configPath) {
-		t.Fatalf("unsafe/incomplete actual wiring: %s", data)
+	if doc.Version != Version || !doc.Webhook.Available || !doc.Telegram.Available || doc.Telegram.Error != "" || doc.Telegram.Counts == nil || strings.Contains(string(data), f.configPath) {
+		t.Fatal("unsafe or incomplete diagnostics")
 	}
 }
 
 func TestDiagnosticsUsesCurrentConfigAndDryRunStore(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
 	configPath := filepath.Join(home, "config", "monitor.yaml")
 	cfg := config.Config{Database: "current.db"}
 	path := filepath.Join(filepath.Dir(configPath), cfg.Database)
@@ -142,12 +131,12 @@ func TestDiagnosticsUsesCurrentConfigAndDryRunStore(t *testing.T) {
 	}
 	callback := newDiagnosticsReader(configPath)
 	first := callback(context.Background(), cfg)
-	if !first.Webhook.Available || first.Telegram.Available {
+	if !first.Webhook.Available || !first.Telegram.Available {
 		t.Fatalf("wrong active storage: %+v", first)
 	}
 	cfg.DryRun = true
 	second := callback(context.Background(), cfg)
-	if second.Webhook.Available || second.Webhook.Counts != nil {
+	if second.Webhook.Available || second.Telegram.Available || second.Webhook.Counts != nil || second.Telegram.Counts != nil {
 		t.Fatal("dry-run switch reused live DB or cached health")
 	}
 	db, err = store.Open(path + ".dry-run")
@@ -157,12 +146,12 @@ func TestDiagnosticsUsesCurrentConfigAndDryRunStore(t *testing.T) {
 	db.Close()
 	// A separate reader bypasses the intentionally cached failed snapshot.
 	second = newDiagnosticsReader(configPath)(context.Background(), cfg)
-	if !second.Webhook.Available {
+	if !second.Webhook.Available || !second.Telegram.Available {
 		t.Fatal("dry-run storage not resolved")
 	}
 	cfg.Database = "reloaded.db"
 	cfg.DryRun = false
-	if third := callback(context.Background(), cfg); third.Webhook.Available {
+	if third := callback(context.Background(), cfg); third.Webhook.Available || third.Telegram.Available {
 		t.Fatal("hot reload ignored current database")
 	}
 	if first.Version != Version || first.CheckedAt.Location() != time.UTC {

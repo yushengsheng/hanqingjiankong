@@ -8,27 +8,28 @@ const { createServer } = require('node:http');
 const { createHash } = require('node:crypto');
 const { gzipSync } = require('node:zlib');
 const { chromium } = require('playwright-core');
-const { now, fullStatus, panelStatus, responseFor } = require('./panel-status-fixture.cjs');
+const { now, panelStatus, responseFor } = require('./panel-status-fixture.cjs');
 const assetDir = process.env.MW_PANEL_ASSETS || path.resolve(__dirname, '../../internal/webpanel/assets');
 const evidence = process.env.MW_PANEL_EVIDENCE;
 const assets = Object.fromEntries(['index.html', 'app.js', 'app.css'].map(name => [name, fs.readFileSync(path.join(assetDir, name))]));
 const manifest = Object.fromEntries(Object.entries(assets).map(([name, bytes]) => [name, createHash('sha256').update(bytes).digest('hex')]));
 console.log('Panel Chromium asset SHA-256:', JSON.stringify(manifest));
 
-for (const width of [390, 1440]) test(`Chromium ${width}px: wire header and gzip status keep dedicated rankings unchanged`, async t => {
+for (const width of [390, 1440]) test(`Chromium ${width}px: gzip status provides current watch prices`, async t => {
   const requests = [], blocked = [], errors = [];
-  let reduced = false;
+  let price = 123.45;
   const server = createServer((req, res) => {
     requests.push({ method: req.method, url: req.url, headers: req.headers });
     if (req.method !== 'GET') { res.writeHead(405).end(); return; }
     if (req.url === '/favicon.ico') { res.writeHead(204).end(); return; }
+    if (req.url === '/assets/logo.png') { res.writeHead(200, { 'Content-Type': 'image/png' }).end(fs.readFileSync(path.join(assetDir, 'logo.png'))); return; }
     const file = { '/': 'index.html', '/assets/app.js': 'app.js', '/assets/app.css': 'app.css' }[req.url];
     if (file) {
       const type = file.endsWith('.html') ? 'text/html; charset=utf-8' : file.endsWith('.js') ? 'application/javascript' : 'text/css';
       res.writeHead(200, { 'Content-Type': type }).end(assets[file]);
       return;
     }
-    const body = responseFor(new URL(req.url, 'http://fixture.test').pathname, reduced ? panelStatus() : fullStatus());
+    const body = responseFor(new URL(req.url, 'http://fixture.test').pathname, panelStatus(price));
     if (body === undefined) { blocked.push(req.url); res.writeHead(404).end(); return; }
     const bytes = Buffer.from(JSON.stringify(body));
     if (req.url === '/api/status') {
@@ -62,48 +63,29 @@ for (const width of [390, 1440]) test(`Chromium ${width}px: wire header and gzip
   await page.goto(origin);
   assert.equal((await initial).headers()['content-encoding'], 'gzip');
   await page.waitForFunction(() => document.querySelector('#status-updated')?.textContent.startsWith('状态读取于') && !document.querySelector('#refresh-status').disabled);
-  const readBoards = () => page.locator('#extreme-panel .ranking-board').evaluateAll(elements => elements.map(element => element.outerHTML));
-  const rankSymbols = side => page.locator(`#extreme-${side}-list .rank-symbol`).allTextContents();
-  const snapshots = {};
-  await page.click('#tab-extreme');
-  snapshots.spot = await readBoards();
-  assert.deepEqual(await rankSymbols('gainers'), ['SPOTUPUSDT']);
-  assert.deepEqual(await rankSymbols('losers'), ['SPOTDOWNUSDT']);
-  await page.click('[data-extreme-crypto="binance_futures"]');
-  snapshots.futures = await readBoards();
-  assert.deepEqual(await rankSymbols('gainers'), ['FUTUREUPUSDT']);
-  assert.deepEqual(await rankSymbols('losers'), ['FUTUREDOWNUSDT']);
-  reduced = true;
-  await page.click('#tab-monitor');
+  await page.click('[data-scope="watch"]');
+  assert.equal(await page.locator('#watch-table .quote-price').innerText(), '123.45');
+  price = 678.9;
   const compressed = page.waitForResponse(response => response.url() === `${origin}/api/status`);
   await page.click('#refresh-status');
   const response = await compressed;
   assert.equal(response.headers()['content-encoding'], 'gzip');
   const payload = await response.json();
-  assert.equal(Object.hasOwn(payload.extreme_status, 'gainers'), false);
-  assert.equal(Object.hasOwn(payload.extreme_status, 'losers'), false);
+  assert.equal(payload.watch_quotes[0].price, price);
   await page.waitForFunction(() => !document.querySelector('#refresh-status').disabled);
-  await page.click('#tab-extreme');
-  assert.deepEqual(await readBoards(), snapshots.futures);
-  await page.click('[data-extreme-crypto="binance"]');
-  assert.deepEqual(await readBoards(), snapshots.spot);
-  assert.deepEqual(await rankSymbols('gainers'), ['SPOTUPUSDT']);
-  assert.deepEqual(await rankSymbols('losers'), ['SPOTDOWNUSDT']);
-  assert.doesNotMatch(await page.locator('#extreme-panel').innerText(), /LEGACY/);
+  assert.equal(await page.locator('#watch-table .quote-price').innerText(), '678.9');
   const statuses = requests.filter(request => request.url === '/api/status');
   assert.ok(statuses.length >= 2);
   for (const request of statuses) {
     assert.equal(request.method, 'GET');
-    assert.equal(request.headers['x-market-watch-view'], 'panel', 'actual server-observed header');
     assert.match(request.headers['accept-encoding'], /gzip/);
     assert.equal(request.headers.accept, 'application/json');
   }
-  for (const request of requests.filter(request => request.url !== '/api/status')) assert.equal(request.headers['x-market-watch-view'], undefined);
   assert.deepEqual(blocked, []);
   assert.deepEqual(errors, []);
   if (evidence) {
     fs.mkdirSync(evidence, { recursive: true });
-    await page.locator('#extreme-rankings-section').screenshot({ path: path.join(evidence, `panel-${width}px.png`), animations: 'disabled' });
-    fs.writeFileSync(path.join(evidence, `panel-${width}px.json`), JSON.stringify({ manifest, width, requests, blocked, errors, snapshots, gzip: true, noLegacyBoards: true }, null, 2) + '\n');
+    await page.locator('#watch-table').screenshot({ path: path.join(evidence, `panel-${width}px.png`), animations: 'disabled' });
+    fs.writeFileSync(path.join(evidence, `panel-${width}px.json`), JSON.stringify({ manifest, width, requests, blocked, errors, price, gzip: true }, null, 2) + '\n');
   }
 });

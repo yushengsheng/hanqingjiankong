@@ -11,62 +11,39 @@ import (
 	"sync"
 )
 
-const statusViewHeader = "X-Market-Watch-View"
-
-// replyStatus is deliberately opt-in, not middleware: session/configuration,
-// diagnostics, writes and every error response must remain uncompressed. Status
-// is a detached market-data view without secrets or request-controlled echoes.
+// Compression is limited to detached status and public market/offer data.
+// Sessions, settings, diagnostics, writes and errors stay uncompressed.
 func replyStatus(w http.ResponseWriter, r *http.Request, value any) {
-	addVary(w.Header(), statusViewHeader)
-	addVary(w.Header(), "Accept-Encoding")
+	encodeStatus(value, wantsGzip(r)).write(w)
+}
+
+type statusBody struct {
+	data       []byte
+	compressed bool
+}
+
+func encodeStatus(value any, compress bool) statusBody {
 	data, err := json.Marshal(value)
-	if err == nil {
-		views := r.Header.Values(statusViewHeader)
-		if len(views) == 1 && views[0] == "panel" {
-			data, err = projectPanelStatus(data)
+	if err != nil {
+		return statusBody{}
+	}
+	data = append(data, '\n')
+	if compress {
+		if compressed, err := gzipBytes(data); err == nil {
+			return statusBody{compressed, true}
 		}
 	}
-	if err != nil {
+	return statusBody{data, false}
+}
+
+func (body statusBody) write(w http.ResponseWriter) {
+	if body.data == nil {
+		addVary(w.Header(), "Accept-Encoding")
 		reject(w, http.StatusInternalServerError, "状态数据编码失败，请检查行情源")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	writeCompressibleBody(w, r, append(data, '\n'), nil)
-}
-
-// Project the marshalled representation, not the caller's Go value: Options.Status
-// accepts any, including custom MarshalJSON implementations and nil. RawMessage
-// preserves number precision, nulls, and all unrelated fields (including both
-// stock price-source families). Only the two direct legacy extreme ranks go.
-func projectPanelStatus(data []byte) ([]byte, error) {
-	if len(data) == 0 || data[0] != '{' {
-		return data, nil
-	}
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, err
-	}
-	raw := bytes.TrimSpace(doc["extreme_status"])
-	if len(raw) == 0 || raw[0] != '{' {
-		return data, nil
-	}
-	var extreme map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &extreme); err != nil {
-		return nil, err
-	}
-	_, gainers := extreme["gainers"]
-	_, losers := extreme["losers"]
-	if !gainers && !losers {
-		return data, nil
-	}
-	delete(extreme, "gainers")
-	delete(extreme, "losers")
-	projected, err := json.Marshal(extreme)
-	if err != nil {
-		return nil, err
-	}
-	doc["extreme_status"] = projected
-	return json.Marshal(doc)
+	writeEncodedBody(w, body.data, body.compressed)
 }
 
 func addVary(h http.Header, name string) {
@@ -153,21 +130,15 @@ func gzipBytes(data []byte) ([]byte, error) {
 	return buf.Bytes(), closeErr
 }
 
-// Call only for successful GET status or immutable embedded assets, after all
-// authorization/validation/encoding has succeeded. Finish compression before
-// committing headers: network write errors must never trigger a second response.
-func writeCompressibleBody(w http.ResponseWriter, r *http.Request, data, cachedGzip []byte) {
+func wantsGzip(r *http.Request) bool {
+	return r.Method == http.MethodGet && acceptsGzip(r.Header)
+}
+
+// Commit headers only after successful encoding or identity fallback.
+func writeEncodedBody(w http.ResponseWriter, data []byte, compressed bool) {
 	addVary(w.Header(), "Accept-Encoding")
-	if r.Method == http.MethodGet && acceptsGzip(r.Header) {
-		compressed := cachedGzip
-		var err error
-		if compressed == nil {
-			compressed, err = gzipBytes(data)
-		}
-		if err == nil {
-			data = compressed
-			w.Header().Set("Content-Encoding", "gzip")
-		}
+	if compressed {
+		w.Header().Set("Content-Encoding", "gzip")
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(http.StatusOK)

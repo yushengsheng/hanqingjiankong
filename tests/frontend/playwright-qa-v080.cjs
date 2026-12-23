@@ -1,7 +1,9 @@
+const { marketResponses } = require('./panel-status-fixture.cjs');
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const { chromium } = require('playwright-core');
+const { navigate } = require('./playwright-navigation.cjs');
 
 const assetsDir = path.resolve(__dirname, '../../internal/webpanel/assets');
 
@@ -10,16 +12,13 @@ const mockSettings = {
   revision: 'qa-rev-1',
   poll_interval: '30s',
   dry_run: false,
-  webhook_configured: true,
-  alpaca_configured: false,
+  telegram: { configured: false, enabled: false, sync_all: true },
   markets: {
     binance: {
-      symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'],
-      strategies: []
+      symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT']
     },
     alpaca: {
-      symbols: ['QQQ', 'AAPL', 'NVDA', 'TSLA'],
-      strategies: []
+      symbols: ['QQQ', 'AAPL', 'NVDA', 'TSLA']
     }
   },
   webhooks: [
@@ -83,6 +82,11 @@ const server = http.createServer((req, res) => {
     res.end(JSON.stringify({ message: '登录成功' }));
     return;
   }
+  if (req.method === 'GET' && marketResponses[url.pathname]) {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(marketResponses[url.pathname]));
+    return;
+  }
   if (url.pathname === '/api/session') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ authenticated: true, csrf: 'mock-csrf' }));
@@ -98,9 +102,9 @@ const server = http.createServer((req, res) => {
     res.end(JSON.stringify(mockStatus));
     return;
   }
-  if (url.pathname === '/api/webhook/status') {
+  if (url.pathname === '/api/webhook/status' && url.searchParams.get('webhook_id') === 'default') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ webhook_id: 'default', configured: true, dry_run: false, cooldown_seconds: 0 }));
+    res.end(JSON.stringify({ webhook_id: 'default', configured: true, dry_run: false, cooldown_seconds: 0, revision: mockSettings.revision, last_test: null }));
     return;
   }
 
@@ -112,7 +116,7 @@ const server = http.createServer((req, res) => {
     return;
   }
   const ext = path.extname(filePath);
-  const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'application/javascript; charset=utf-8' };
+  const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'application/javascript; charset=utf-8', '.png': 'image/png' };
   res.writeHead(200, { 'Content-Type': types[ext] || 'text/plain' });
   res.end(fs.readFileSync(filePath));
 });
@@ -128,7 +132,8 @@ const server = http.createServer((req, res) => {
     args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu']
   });
 
-  const outDir = '/home/wengyanling----/.hermes/cache/scratch/v080-qa';
+  const outDir = process.env.MW_EVIDENCE_DIR || path.resolve(__dirname, 'evidence-mw');
+  fs.mkdirSync(outDir, { recursive: true });
 
   // 1. Desktop 1280x800
   {
@@ -143,6 +148,7 @@ const server = http.createServer((req, res) => {
     await page.waitForSelector('#app-view:not([hidden])', { timeout: 5000 });
 
     // Screenshot main watchlist
+    await page.click('[data-scope="watch"]');
     await page.screenshot({ path: path.join(outDir, '01-desktop-watchlist.png'), fullPage: false });
 
     // Open Alert Dialog on BTCUSDT (which has saved alerts)
@@ -158,11 +164,11 @@ const server = http.createServer((req, res) => {
     await page.click('#close-alert-dialog');
 
     // Switch to Templates Tab
-    await page.click('[data-tab="strategies"]');
+    await navigate(page, 'strategies');
     await page.screenshot({ path: path.join(outDir, '03-desktop-templates.png'), fullPage: false });
 
     // Switch to Webhooks/Connections Tab
-    await page.click('[data-tab="connections"]');
+    await navigate(page, 'connections');
     await page.locator('#named-webhooks').scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(outDir, '04-desktop-connections.png'), fullPage: false });
 
@@ -174,14 +180,15 @@ const server = http.createServer((req, res) => {
     const page = await browser.newPage({ viewport: { width: 375, height: 812 } });
     await page.goto(baseUrl);
     await page.waitForSelector('#app-view:not([hidden])');
+    await page.click('[data-scope="watch"]');
     await page.screenshot({ path: path.join(outDir, '05-mobile-watchlist.png'), fullPage: false });
 
     // Mobile Templates
-    await page.click('[data-tab="strategies"]');
+    await navigate(page, 'strategies');
     await page.screenshot({ path: path.join(outDir, '06-mobile-templates.png'), fullPage: false });
 
     // Mobile Connections
-    await page.click('[data-tab="connections"]');
+    await navigate(page, 'connections');
     await page.screenshot({ path: path.join(outDir, '07-mobile-connections.png'), fullPage: false });
 
     await page.close();
@@ -192,7 +199,7 @@ const server = http.createServer((req, res) => {
     const page = await browser.newPage({ viewport: { width: 320, height: 640 } });
     await page.goto(baseUrl);
     await page.waitForSelector('#app-view:not([hidden])');
-    await page.click('[data-tab="connections"]');
+    await navigate(page, 'connections');
     const scrollWidth = await page.evaluate(() => document.documentElement.scrollWidth);
     const clientWidth = await page.evaluate(() => document.documentElement.clientWidth);
     console.log(`320px check: scrollWidth=${scrollWidth}, clientWidth=${clientWidth}`);

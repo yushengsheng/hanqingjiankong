@@ -18,9 +18,7 @@ func repairLiveController(t *testing.T) (*Controller, config.Config, map[string]
 	cfg.Database = filepath.Join(t.TempDir(), "live.db")
 	cfg.DryRun = false
 	cfg.Webhook.AllowHTTP = true
-	ext := config.DefaultExtremeConfig()
-	cfg.Extreme = &ext
-	secrets := map[string]string{cfg.Webhook.URLEnv: "http://127.0.0.1:1"}
+	secrets := map[string]string{cfg.Endpoints[0].URLEnv: "http://127.0.0.1:1"}
 	c, err := New(cfg, filepath.Join(t.TempDir(), "config.yaml"), secrets, nil, io.Discard)
 	if err != nil {
 		t.Fatal(err)
@@ -40,35 +38,39 @@ func seedRepairEvent(t *testing.T, c *Controller, r model.Rule, now time.Time) *
 	}
 	return e
 }
-func TestRepairExtremeOnlyApplyPreservesOrdinaryPending(t *testing.T) {
+func TestTemplateOnlyApplyPreservesPending(t *testing.T) {
 	c, cfg, secrets := repairLiveController(t)
 	now := time.Now()
 	e := seedRepairEvent(t, c, cfg.Rules[0], now)
-	ext := *cfg.Extreme
-	ext.NotifyWechat = false
-	cfg.Extreme = &ext
+	cfg.Templates = []config.AlertTemplate{{ID: "watch", Name: "My list"}}
+	old := c.active
 	if err := c.Apply(cfg, secrets, nil); err != nil {
 		t.Fatal(err)
 	}
+	if c.active != old || len(c.active.cfg.Templates) != 1 || c.active.cfg.Templates[0].ID != "watch" {
+		t.Fatal("template save did not update the existing monitor")
+	}
 	jobs, err := c.active.db.Due(context.Background(), now, 10)
 	if err != nil || len(jobs) != 1 || jobs[0].Event.ID != e.ID {
-		t.Fatalf("extreme-only apply cancelled ordinary job: %+v %v", jobs, err)
+		t.Fatalf("template-only apply cancelled ordinary job: %+v %v", jobs, err)
 	}
 }
 func TestRepairChangedRulePreservesUnrelatedPending(t *testing.T) {
 	c, cfg, secrets := repairLiveController(t)
 	now := time.Now()
-	r := cfg.Rules[0]
-	r.ID = "eth"
-	r.Symbol = "ETHUSDT"
-	cfg.Rules = append(cfg.Rules, r)
+	cfg.Markets.Binance.Symbols = append(cfg.Markets.Binance.Symbols, "ETHUSDT")
+	second := cfg.Alerts[0]
+	second.Symbol = "ETHUSDT"
+	cfg, err := config.WithAlerts(cfg, append(cfg.Alerts, second), cfg.Endpoints)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := c.Apply(cfg, secrets, nil); err != nil {
 		t.Fatal(err)
 	}
 	seedRepairEvent(t, c, cfg.Rules[0], now)
-	e := seedRepairEvent(t, c, r, now)
-	cfg.Rules = append([]model.Rule(nil), cfg.Rules...)
-	cfg.Rules[0].Threshold = 20
+	e := seedRepairEvent(t, c, cfg.Rules[1], now)
+	cfg.Alerts[0].Strategies[0].Threshold = 20
 	if err := c.Apply(cfg, secrets, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -77,18 +79,16 @@ func TestRepairChangedRulePreservesUnrelatedPending(t *testing.T) {
 		t.Fatalf("unrelated job lost: %+v %v", jobs, err)
 	}
 }
-func TestRepairFailedExtremeCommitDoesNotCancelOrdinary(t *testing.T) {
+func TestFailedTemplateCommitDoesNotCancelPending(t *testing.T) {
 	c, cfg, secrets := repairLiveController(t)
 	now := time.Now()
 	seedRepairEvent(t, c, cfg.Rules[0], now)
-	ext := *cfg.Extreme
-	ext.NotifyWechat = false
-	cfg.Extreme = &ext
+	cfg.Templates = []config.AlertTemplate{{ID: "watch", Name: "My list"}}
 	if err := c.Apply(cfg, secrets, func() error { return errors.New("injected failed config commit") }); err == nil {
 		t.Fatal("failed commit accepted")
 	}
 	jobs, err := c.active.db.Due(context.Background(), now, 10)
 	if err != nil || len(jobs) != 1 {
-		t.Fatalf("ordinary job lost after failed extreme commit: %+v %v", jobs, err)
+		t.Fatalf("ordinary job lost after failed template commit: %+v %v", jobs, err)
 	}
 }

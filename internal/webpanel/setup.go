@@ -26,16 +26,6 @@ type SetupRouter struct {
 	handler http.Handler
 }
 
-// Workers must not construct a panel or read credentials before setup completes.
-func (s *SetupRouter) BinanceCatalogCredential() (string, string, error) {
-	s.mu.Lock()
-	handler := s.handler
-	s.mu.Unlock()
-	if panel, ok := handler.(*Panel); ok {
-		return panel.BinanceCatalogCredential()
-	}
-	return "", "unconfigured", nil
-}
 func readPanelAuth(path string) (Auth, bool, error) {
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		return Auth{}, false, nil
@@ -114,7 +104,7 @@ func setupHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 }
 func (s *SetupRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	setupHeaders(w)
@@ -127,6 +117,10 @@ func (s *SetupRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !sameOrigin(r) {
 		reject(w, 403, "拒绝跨站请求")
+		return
+	}
+	if r.Method == "GET" && r.URL.Path == logoPath {
+		serveLogo(w)
 		return
 	}
 	if r.Method == "GET" && (r.URL.Path == "/setup.js" || r.URL.Path == "/setup.css") {
@@ -190,6 +184,14 @@ func (s *SetupRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token, err := readSetupToken(s.opt.SetupPath)
+	if err != nil {
+		// Another router may have published the account and retired the link
+		// between our initial check and this read.
+		if _, ready, checkErr := readPanelAuth(s.opt.AuthPath); checkErr == nil && ready {
+			reject(w, 409, "已经设置，请登录")
+			return
+		}
+	}
 	if err != nil || subtle.ConstantTimeCompare([]byte(token.Token), []byte(r.Header.Get("X-Market-Setup-Token"))) != 1 {
 		reject(w, 403, "一次性设置链接无效")
 		return
@@ -205,7 +207,7 @@ func (s *SetupRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	auth, err = MakeAuth(body.Username, body.Password)
 	if err != nil {
-		reject(w, 400, "用户名无效，密码需16至256字节且确认一致")
+		reject(w, 400, "用户名和密码不能为空，且两次密码须一致")
 		return
 	}
 	data, err := json.Marshal(auth)
@@ -231,7 +233,7 @@ func decodeSetup(w http.ResponseWriter, r *http.Request, dst any) error {
 	if r.Header.Get("Content-Type") != "application/json" && r.Header.Get("Content-Type") != "application/json; charset=utf-8" {
 		return errors.New("需要JSON请求")
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxJSONBodyBytes))
 	if err != nil {
 		return err
 	}

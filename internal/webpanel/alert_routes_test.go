@@ -10,7 +10,7 @@ import (
 func TestSymbolAlertRoutesRequireAuthenticationCSRFAndSameOrigin(t *testing.T) {
 	p := setupSymbolPanel(t)
 	cookie, csrf := login(t, p)
-	for _, path := range []string{"/api/webhooks", "/api/symbol-alerts"} {
+	for _, path := range []string{"/api/webhooks", "/api/symbol-alerts", "/api/alert-batch", "/api/telegram", "/api/telegram/test"} {
 		if w := request(p, "POST", path, `{}`, nil, csrf); w.Code != 401 {
 			t.Fatalf("%s auth=%d", path, w.Code)
 		}

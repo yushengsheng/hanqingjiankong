@@ -14,18 +14,14 @@ import (
 	"time"
 )
 
-func TestBuildFeedsStocksNoCredentialsAndSharedLifecycle(t *testing.T) {
-	cfg, err := config.Parse([]byte("equity_source: binance_stocks\nmarkets:\n  alpaca:\n    symbols: [QQQ]\n    strategies: []\nalerts: []\n"))
+func TestBuildFeedsStocksSingleRunner(t *testing.T) {
+	cfg, err := config.Parse([]byte("equity_source: binance_stocks\nmarkets:\n  alpaca:\n    symbols: [QQQ]\nalerts: []\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	calls := 0
-	a, o := BuildFeeds(cfg, &http.Client{}, func(string) string { calls++; return "" })
-	if calls != 0 {
-		t.Fatalf("stock source consulted credentials %d times", calls)
-	}
-	if a["alpaca"] != o["alpaca"] || fmt.Sprintf("%T", a["alpaca"]) != "*provider.BinanceStocks" {
-		t.Fatalf("wrong source %T %T", a["alpaca"], o["alpaca"])
+	feeds := BuildFeeds(cfg, &http.Client{})
+	if fmt.Sprintf("%T", feeds["alpaca"]) != "*provider.BinanceStocks" || len(RunnableFeeds(feeds)) != 1 {
+		t.Fatalf("wrong source %T or duplicate runner", feeds["alpaca"])
 	}
 }
 
@@ -54,7 +50,7 @@ func TestStocksControllerLifecycleStopsBeforeApplyCommit(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	cfg, err := config.Parse([]byte("equity_source: binance_stocks\nrequest_timeout: 1s\nmarkets:\n  alpaca:\n    symbols: [QQQ]\n    strategies: []\nalerts: []\n"))
+	cfg, err := config.Parse([]byte("equity_source: binance_stocks\nrequest_timeout: 1s\nmarkets:\n  alpaca:\n    symbols: [QQQ]\nalerts: []\n"))
 	if err != nil {
 		t.Fatal(err)
 	}

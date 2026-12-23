@@ -29,10 +29,21 @@ test('missing token cannot submit or present open registration', async () => {
  const f=fixture('');await f.flush();assert.match(f.els['setup-message'].textContent,/从服务器安装输出打开一次性设置链接/);assert.equal(f.els['setup-submit'].disabled,true);
  await f.submit();assert.equal(f.calls.length,1);
 });
-test('password confirmation and UTF-8 byte bounds are checked without POST',async()=>{
- const f=fixture('#setup='+'a'.repeat(64));await f.flush();f.els.username.value='owner';
- for(const [password,confirm] of [['short','short'],['a-private-password-123','different'],['密'.repeat(86),'密'.repeat(86)]]){f.els.password.value=password;f.els['password-confirm'].value=confirm;await f.submit();}
- assert.equal(f.calls.length,1);
+test('setup rejects empty or mismatched passwords before POST and accepts matching values of any length', async () => {
+  for (const value of ['短', '密'.repeat(86)]) {
+    const f = fixture('#setup=' + 'a'.repeat(64), [{enabled: true}, {ok: true}]);
+    await f.flush();
+    f.els.username.value = '例';
+    await f.submit();
+    f.els.password.value = value;
+    await f.submit();
+    assert.equal(f.calls.length, 1);
+    f.els['password-confirm'].value = value;
+    await f.submit();
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.calls[1].options.method, 'POST');
+    assert.equal(JSON.parse(f.calls[1].options.body).password, value);
+  }
 });
 test('ambiguous POST clears drafts, uses fixed error, disables blind retries',async()=>{
  const f=fixture('#setup='+'a'.repeat(64),[{enabled:true},new Error('secret-upstream-password')]);await f.flush();f.els.username.value='owner';f.els.password.value='a-private-password-123';f.els['password-confirm'].value=f.els.password.value;await f.submit();

@@ -7,11 +7,11 @@ No user services, firewall, SSH, Docker, npm or Go are changed/installed.
 Install dependencies may run distro package maintainer scripts; existing Nginx
 configuration is never replaced and the installer itself never restarts Nginx.
 
-Root entry points download the entire **v0.9.0-tagged** manager before invoking
+Root entry points download the entire **v0.10.0-tagged** manager before invoking
 Python in isolated mode. If that tag is not public yet, they fail before changes.
 The fixed repository is `yushengsheng/hanqingjiankong`; archive and checksum URLs
 come only from a validated latest/tag GitHub release in that repository.
-`--version v0.9.0` chooses a fixed release; otherwise latest must be stable semver.
+`--version v0.10.0` chooses a fixed release; otherwise latest must be stable semver.
 The manager has no environment-based URL/root/runner/checksum override.
 
 ## Local tests and real binaries
@@ -20,21 +20,20 @@ The manager has no environment-based URL/root/runner/checksum override.
 python3 -m unittest discover -s tests -p test_install_manager.py
 python3 -O -m unittest discover -s tests -p test_install_manager.py
 bash -n install.sh update.sh uninstall.sh
-python3 scripts/package_release.py --version v0.9.0 --go /absolute/path/to/go --output /new/output/directory
+python3 scripts/package_release.py --version v0.10.0 --go /absolute/path/to/go --output /new/output/directory
 ```
 
 The unittest lifecycle fixtures are synthetic and run **no** system commands.
-Their checks cover archive/checksum failures, port 65535, root identity and
-unknown-file refusal, preserve-auth/config upgrades, SQLite WAL-inclusive stopped
-backups, code-only health-failure rollback, keep-data uninstall and explicit purge.
-A real SQLite fixture transitions an outbox row from pending to accepted with one
-attempt during candidate startup, then fails health: rollback must retain accepted/1
-and return no rows under the `Store.Due` eligibility predicate. The pre-upgrade
-backup remains pending/0 for manual reference only. Other candidate DB/WAL/temp
-writes survive too; incompatible old-version readiness ends with the service stopped
-and an explicit manual-recovery error. Normal upgrade verifies exact config/auth
-bytes and unchanged public/internal ports; even a healthy candidate may not reset
-credentials or config.
+Tests cover archive and checksum failures, port 65535, root identity checks,
+unknown files, preservation of auth and configuration, stopped SQLite backups
+including WAL, upgrade failures, keep-data uninstall and explicit purge.
+A SQLite fixture records one accepted delivery during candidate startup and
+then fails the health check. The live row must retain its accepted status and
+attempt count of one. The pending row remains only in the stopped backup.
+The tests also verify that a failed startup leaves the selected release in
+place, that no other version starts, and that unexpected changes to auth or
+configuration stop the service even after a successful health check.
+
 The production-root health branch is exercised offline using parsed HTTP response
 bytes: the backend requires both `X-Forwarded-Proto: https` and
 `X-Real-IP: 127.0.0.1`; a missing identity header receives a 400 fixture, not a
@@ -91,26 +90,29 @@ does not prove remote reachability through a user's firewall or cloud network.
   ownership; the enclosing directory is mode 0700. Backups contain secrets and
   need the same protection as live data. There is no automatic backup pruning.
 
-Upgrade validates downloads, hashes, version and config before stopping. After
-stop it backs up, swaps current, starts/checks the target. On failure it stops the
-candidate and swaps current back to the hash-verified old binary. **It never restores
-any database, WAL, outbox or other application data automatically.** Candidate
-writes stay in the live data directory, including accepted notification attempts;
-rewinding to a pending snapshot could deliver a notification twice. Only original
-config/auth bytes and the installation marker are protected/restored, not the full
-`var-lib` snapshot. Backups remain untouched as manual recovery references.
+Upgrade checks downloads, hashes, version and configuration before stopping the
+service. A validation failure leaves the running service untouched. Once stopped,
+the installer takes a full backup, switches `current`, records the selected
+version and binary hash in the installation marker, then starts and checks the
+new service. The marker identifies the selected files. It does not certify
+service health.
 
-The old binary is then started/checked against the current data. If startup or
-readiness fails (for example an incompatible candidate schema), the installer
-stops the service and reports that manual recovery is required; it does not claim
-successful rollback. Inspect the current data, backup and candidate migration
-before selecting a compatible binary or manually reconciling state. Never blindly
-restore an older DB and replay old pending outbox jobs; reconcile accepted/sent/
-unknown delivery evidence first. If stopping fails, the error explicitly says the
-service could not be confirmed stopped and needs operator intervention.
-A failed candidate release is retained and an identical version directory cannot
-be overwritten. An operator must examine/remove that **root-owned known candidate**
-to retry.
+Any failure during backup, switching or marker update leaves the service
+stopped. A failed start, health check or auth/config comparison causes an
+explicit stop. If the stop command fails, the installer reports that it cannot
+confirm shutdown and requests immediate operator intervention. Check the
+service state before retrying.
+
+The installer never switches back to an earlier release or restarts it. It
+leaves live configuration, credentials, databases and WAL files untouched on
+failure. Review the selected version and marker, compare live files with the
+protected backup and investigate the failure before restarting. If the marker
+write failed, resolve the mismatch with `current` before further management
+operations. Existing release directories cannot be overwritten. Keep the
+selected release in place.
+
+Review delivery records before any manual recovery. Restoring an earlier pending
+snapshot could resend an alert that the new service already delivered.
 
 Default uninstall removes only owned units, owned Nginx snippets and known code,
 preserving `/var/lib/market-watch`, `/etc/market-watch` and stopped backups.
@@ -144,7 +146,7 @@ for new certificates. The renewal timer checks four times daily and reloads
 Nginx after renewal; no shared lineage/hook is overwritten. Issuance, trust and
 renewal remain network/CA dependent; synthetic tests are not issuance evidence.
 
-Setup uses the separate bootstrap contract (`--init-setup`, never `--init-web`).
+A new installation initializes the setup link with `--init-setup`.
 The one-time `https://HOST:PORT/#setup=TOKEN` link is written only to `/dev/tty`,
 not stdout/logs/manifest. If no terminal exists, retrieve it from a terminal with
 `sudo python3 /opt/market-watch/install_manager.py setup-url`. Upgrade never

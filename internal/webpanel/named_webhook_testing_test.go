@@ -128,6 +128,7 @@ func TestNamedManualWebhookRequestContextCancellationIsUnknownNotRetried(t *test
 	w := httptest.NewRecorder()
 	p.mu.Lock()
 	p.manualWebhookTest(w, r)
+	p.mu.Unlock()
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"unknown"`) || calls.Load() != 0 {
 		t.Fatalf("canceled=%d %s calls=%d", w.Code, w.Body.String(), calls.Load())
 	}

@@ -15,7 +15,7 @@ func TestBehindProxyModeWorksWithoutApplicationCertificate(t *testing.T) {
 	defer writer.Release()
 	done := make(chan int, 1)
 	go func() {
-		done <- serveWeb(ctx, f.cfg, nil, f.configPath, f.statePath, f.authPath, "", "", "127.0.0.1:0", writer, io.Discard, true)
+		done <- serveWeb(ctx, f.cfg, nil, f.configPath, f.statePath, f.authPath, "", "", "127.0.0.1:0", writer, io.Discard, true, f.authPath+".setup")
 	}()
 	select {
 	case code := <-done:
@@ -40,7 +40,7 @@ func TestBehindProxyModeWorksWithoutApplicationCertificate(t *testing.T) {
 }
 func TestBehindProxyModeRejectsPublicBind(t *testing.T) {
 	f := lifecycleFixture(t)
-	if code := serveWeb(context.Background(), f.cfg, nil, f.configPath, f.statePath, f.authPath, "", "", "0.0.0.0:0", io.Discard, io.Discard, true); code != 2 {
+	if code := serveWeb(context.Background(), f.cfg, nil, f.configPath, f.statePath, f.authPath, "", "", "0.0.0.0:0", io.Discard, io.Discard, true, f.authPath+".setup"); code != 2 {
 		t.Fatalf("public plain HTTP bind must be rejected: %d", code)
 	}
 }

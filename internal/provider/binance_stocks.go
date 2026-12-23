@@ -15,30 +15,77 @@ import (
 	"marketwatch/internal/model"
 )
 
+// StockQuoteMaxAge applies at stream receipt, sampling, and alert evaluation.
+const StockQuoteMaxAge = 30 * time.Second
+
 type stockState struct {
 	phase      string
 	phaseTime  time.Time
 	status     string
 	statusTime time.Time
 	quoteEvent int64
+	quote      model.Quote
+	session    model.StockSession
+	active     bool // At least one valid quote on this connection.
+	changed    chan struct{}
+}
+
+func (s *stockState) notifyLocked() {
+	if s.changed != nil {
+		close(s.changed)
+		s.changed = nil
+	}
+}
+
+// The price stream is a display snapshot. Its latest trade time is nullable
+// and is not the timestamp of either regular-session close.
+type stockRate struct {
+	Symbol string          `json:"s"`
+	Phase  string          `json:"mp"`
+	Time   int64           `json:"t"`
+	Last   json.RawMessage `json:"lrc"`
+	Prior  json.RawMessage `json:"prc"`
+	Today  json.RawMessage `json:"tc"`
+}
+
+func sessionPrice(raw json.RawMessage) float64 {
+	var number json.Number
+	if json.Unmarshal(raw, &number) != nil {
+		return 0
+	}
+	value, err := number.Float64()
+	if err != nil || !validPrice(value) {
+		return 0
+	}
+	return value
+}
+
+func (r stockRate) session(now time.Time) model.StockSession {
+	phase, last := stockPhase(r.Phase), sessionPrice(r.Last)
+	if phase == "" || last == 0 {
+		return model.StockSession{}
+	}
+	// During rollover Binance keeps the old pair until the closing minute
+	// is final. Require today's close in POST, including on early closes.
+	hasToday := len(r.Today) > 0 && string(r.Today) != "null"
+	if (phase == "POST" || phase == "C" && hasToday) && sessionPrice(r.Today) != last {
+		return model.StockSession{}
+	}
+	return model.StockSession{Close: last, PreviousClose: sessionPrice(r.Prior), Phase: phase, ReceivedAt: now}
 }
 
 // BinanceStocks receives public cash-equity BBOs; it never supplies backfilled history.
 // Construction is offline. The owner must start Run and cancel/wait for it on shutdown.
 type BinanceStocks struct {
-	states                        map[string]stockState
+	states                        map[string]*stockState // Keys and pointers are immutable after construction.
 	base                          string
-	symbols                       map[string]string
 	mu                            sync.Mutex
-	changed                       chan struct{}
-	quotes                        map[string]model.Quote
 	running, connected, attempted bool
-	active                        map[string]bool
 	initErr                       error
 }
 
 func NewBinanceStocks(wsBase string, symbols []string) *BinanceStocks {
-	b := &BinanceStocks{states: make(map[string]stockState), base: wsBase, symbols: make(map[string]string), quotes: make(map[string]model.Quote), changed: make(chan struct{})}
+	b := &BinanceStocks{base: wsBase, states: make(map[string]*stockState)}
 	if len(symbols) == 0 {
 		b.initErr = errors.New("stock stream requires configured symbols")
 	}
@@ -51,51 +98,87 @@ func NewBinanceStocks(wsBase string, symbols []string) *BinanceStocks {
 			b.initErr = errors.New("invalid stock symbol")
 			continue
 		}
-		if _, exists := b.symbols[symbol]; exists {
+		if _, exists := b.states[symbol]; exists {
 			b.initErr = errors.New("duplicate stock symbol")
 			continue
 		}
-		b.symbols[symbol] = symbol
+		b.states[symbol] = &stockState{}
 	}
 	return b
 }
-func (b *BinanceStocks) notifyLocked() { close(b.changed); b.changed = make(chan struct{}) }
+
+// StockSession does not wait for a BBO, which may be absent all weekend.
+func (b *BinanceStocks) StockSession(symbol string) model.StockSession {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	state := b.states[symbol]
+	if state == nil || !b.connected {
+		return model.StockSession{}
+	}
+	s := state.session
+	// Three-second pushes can rotate through batches of different tickers.
+	if age := time.Since(s.ReceivedAt); age < 0 || age > 10*time.Minute {
+		return model.StockSession{}
+	}
+	return s
+}
+
+// Retain last-known prices and halt ordering for display across reconnects.
+// Neither a session close nor an active quote can cross connections.
+func (b *BinanceStocks) setConnectedLocked(connected bool) {
+	b.connected = connected
+	b.attempted = true
+	for _, state := range b.states {
+		state.active = false
+		state.session = model.StockSession{}
+		state.notifyLocked()
+	}
+}
+
+func (b *BinanceStocks) latestLocked(state *stockState) (model.Quote, error) {
+	q := state.quote
+	q.Phase, q.TradingStatus = state.phase, state.status
+	if b.attempted && (!b.connected || (!state.active && !q.Time.IsZero())) {
+		return q, ErrStreamDisconnected
+	}
+	if b.connected {
+		if state.status != "" && state.status != "TRADING_RESUMED" && state.status != "SHORT_SALE_RESTRICTED" {
+			return q, ErrMarketHalted
+		}
+		if state.phase == "C" {
+			return q, ErrMarketClosed
+		}
+		if state.active {
+			if age := time.Since(q.Time); age < 0 || age > StockQuoteMaxAge {
+				return q, errors.New("stock quote is stale")
+			}
+			return q, nil
+		}
+	}
+	return q, ErrStockWarmingUp
+}
+
 func (b *BinanceStocks) Latest(ctx context.Context, symbol string) (model.Quote, error) {
-	if _, ok := b.symbols[symbol]; !ok {
+	state := b.states[symbol]
+	if state == nil {
 		return model.Quote{}, errResponse
 	}
+	_, hasDeadline := ctx.Deadline()
 	for {
 		if err := ctx.Err(); err != nil {
 			return model.Quote{}, err
 		}
 		b.mu.Lock()
-		q := b.quotes[symbol]
-		state := b.states[symbol]
-		q.Phase = state.phase
-		q.TradingStatus = state.status
-		active := b.active == nil || b.active[symbol]
-		connected, attempted, running, ch := b.connected, b.attempted, b.running, b.changed
+		q, err := b.latestLocked(state)
+		if err != ErrStockWarmingUp || (!b.running && !hasDeadline) {
+			b.mu.Unlock()
+			return q, err
+		}
+		if state.changed == nil {
+			state.changed = make(chan struct{})
+		}
+		ch := state.changed
 		b.mu.Unlock()
-		if attempted && (!connected || (!active && !q.Time.IsZero())) {
-			return q, ErrStreamDisconnected
-		}
-		if connected {
-			if state.status != "" && state.status != "TRADING_RESUMED" && state.status != "SHORT_SALE_RESTRICTED" {
-				return q, ErrMarketHalted
-			}
-			if state.phase == "C" {
-				return q, ErrMarketClosed
-			}
-			if active && !q.Time.IsZero() {
-				if time.Since(q.Time) > 30*time.Second || q.Time.After(time.Now()) {
-					return q, errors.New("stock quote is stale")
-				}
-				return q, nil
-			}
-		}
-		if _, hasDeadline := ctx.Deadline(); !running && !hasDeadline {
-			return q, ErrStockWarmingUp
-		}
 		select {
 		case <-ctx.Done():
 			return q, ctx.Err()
@@ -129,18 +212,15 @@ func (b *BinanceStocks) Run(ctx context.Context) error {
 		return errors.New("stock stream is already running")
 	}
 	b.running = true
-	b.notifyLocked()
 	b.mu.Unlock()
 	defer func() {
 		b.mu.Lock()
 		b.running = false
-		b.connected = false
-		b.attempted = true
-		b.notifyLocked()
+		b.setConnectedLocked(false)
 		b.mu.Unlock()
 	}()
 	streams := []string{"price", "calendar"}
-	for _, s := range b.symbols {
+	for s := range b.states {
 		streams = append(streams, s+"@quote", s+"@tradingStatus")
 	}
 	u, err := url.Parse(strings.TrimRight(b.base, "/") + "/stream")
@@ -152,10 +232,7 @@ func (b *BinanceStocks) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
 		b.connect(ctx, u.String())
 		b.mu.Lock()
-		b.connected = false
-		b.attempted = true
-		b.active = make(map[string]bool)
-		b.notifyLocked()
+		b.setConnectedLocked(false)
 		b.mu.Unlock()
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -222,10 +299,7 @@ func (b *BinanceStocks) connect(ctx context.Context, address string) {
 		}
 	}()
 	b.mu.Lock()
-	b.connected = true
-	b.attempted = true
-	b.active = make(map[string]bool)
-	b.notifyLocked()
+	b.setConnectedLocked(true)
 	b.mu.Unlock()
 	c.SetReadLimit(4 << 20)
 	refresh := func() error { return c.SetReadDeadline(time.Now().Add(20 * time.Second)) }
@@ -265,22 +339,33 @@ func stockPhase(p string) string {
 	}
 	return ""
 }
+
+func (s *stockState) setPhaseLocked(phase string, stamp time.Time) {
+	if phase == "" || stamp.Before(s.phaseTime) {
+		return
+	}
+	if s.session.Phase != phase {
+		s.session = model.StockSession{}
+	}
+	if s.phase != phase {
+		s.phase = phase
+		s.notifyLocked()
+	}
+	s.phaseTime = stamp
+}
+
 func (b *BinanceStocks) receiveState(stream string, raw json.RawMessage) bool {
 	if stream != "price" && stream != "calendar" && !strings.HasSuffix(stream, "@tradingStatus") {
 		return false
 	}
 	var ev struct {
-		Event  string `json:"e"`
-		Symbol string `json:"symbol"`
-		Status string `json:"status"`
-		Time   int64  `json:"time"`
-		To     string `json:"to"`
-		TS     int64  `json:"ts"`
-		Rates  []struct {
-			Symbol string `json:"s"`
-			Phase  string `json:"mp"`
-			Time   int64  `json:"t"`
-		} `json:"rates"`
+		Event  string      `json:"e"`
+		Symbol string      `json:"symbol"`
+		Status string      `json:"status"`
+		Time   int64       `json:"time"`
+		To     string      `json:"to"`
+		TS     int64       `json:"ts"`
+		Rates  []stockRate `json:"rates"`
 	}
 	if json.Unmarshal(raw, &ev) != nil {
 		return true
@@ -290,43 +375,40 @@ func (b *BinanceStocks) receiveState(stream string, raw json.RawMessage) bool {
 	if !b.connected {
 		return true
 	}
-	setPhase := func(symbol, phase string, stamp time.Time) {
-		state := b.states[symbol]
-		if phase != "" && !stamp.Before(state.phaseTime) {
-			state.phase = phase
-			state.phaseTime = stamp
-			b.states[symbol] = state
-		}
-	}
 	switch {
 	case stream == "price" && ev.Event == "price":
+		receivedAt := time.Now().UTC()
 		for _, r := range ev.Rates {
-			if _, ok := b.symbols[r.Symbol]; ok {
+			if state := b.states[r.Symbol]; state != nil {
 				stamp := time.UnixMilli(r.Time)
-				if validTime(stamp) && !stamp.After(time.Now()) {
-					setPhase(r.Symbol, stockPhase(r.Phase), stamp)
+				if validTime(stamp) && !stamp.After(receivedAt) {
+					state.setPhaseLocked(stockPhase(r.Phase), stamp)
 				}
+				session := r.session(receivedAt)
+				if state.phase != "" && session.Phase != state.phase {
+					session = model.StockSession{}
+				}
+				state.session = session
 			}
 		}
 	case stream == "calendar" && ev.Event == "calendar":
 		stamp := time.UnixMilli(ev.TS)
 		if validTime(stamp) && !stamp.After(time.Now()) {
-			for symbol := range b.symbols {
-				setPhase(symbol, stockPhase(ev.To), stamp)
+			phase := stockPhase(ev.To)
+			for _, state := range b.states {
+				state.setPhaseLocked(phase, stamp)
 			}
 		}
 	case stream == ev.Symbol+"@tradingStatus" && ev.Event == "tradingStatus":
-		if _, ok := b.symbols[ev.Symbol]; ok && ev.Status != "" {
+		if state := b.states[ev.Symbol]; state != nil && ev.Status != "" {
 			stamp := time.UnixMilli(ev.Time)
-			state := b.states[ev.Symbol]
 			if validTime(stamp) && !stamp.Before(state.statusTime) && !(stamp.After(time.Now()) && (ev.Status == "TRADING_RESUMED" || ev.Status == "SHORT_SALE_RESTRICTED")) {
 				state.status = ev.Status
 				state.statusTime = stamp
-				b.states[ev.Symbol] = state
+				state.notifyLocked()
 			}
 		}
 	}
-	b.notifyLocked()
 	return true
 }
 func (b *BinanceStocks) receive(raw []byte) {
@@ -351,28 +433,25 @@ func (b *BinanceStocks) receive(raw []byte) {
 	if json.Unmarshal(env.Data, &event) != nil || event.Event != "quote" {
 		return
 	}
-	if _, ok := b.symbols[event.Symbol]; !ok || env.Stream != event.Symbol+"@quote" {
+	state := b.states[event.Symbol]
+	if state == nil || env.Stream != event.Symbol+"@quote" {
 		return
 	}
 	bid, bidErr := strconv.ParseFloat(event.Bid, 64)
 	ask, askErr := strconv.ParseFloat(event.Ask, 64)
 	stamp := time.UnixMilli(event.Time).UTC()
 	now := time.Now()
-	if bidErr != nil || askErr != nil || !validPrice(bid) || !validPrice(ask) || bid > ask || !validTime(stamp) || stamp.After(now) || now.Sub(stamp) > 30*time.Second {
+	if bidErr != nil || askErr != nil || !validPrice(bid) || !validPrice(ask) || bid > ask || !validTime(stamp) || stamp.After(now) || now.Sub(stamp) > StockQuoteMaxAge {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	state := b.states[event.Symbol]
-	previous := b.quotes[event.Symbol].Time
+	previous := state.quote.Time
 	if !b.connected || stamp.Before(previous) || (stamp.Equal(previous) && event.EventTime <= state.quoteEvent) {
 		return
 	}
 	state.quoteEvent = event.EventTime
-	b.states[event.Symbol] = state
-	b.quotes[event.Symbol] = model.Quote{Market: "alpaca", Symbol: event.Symbol, Feed: "binance-stock-midpoint", Price: bid + (ask-bid)/2, Bid: bid, Ask: ask, Time: stamp}
-	if b.active != nil {
-		b.active[event.Symbol] = true
-	}
-	b.notifyLocked()
+	state.quote = model.Quote{Market: "alpaca", Symbol: event.Symbol, Feed: model.BinanceStockMidpointFeed, Price: bid + (ask-bid)/2, Bid: bid, Ask: ask, Time: stamp}
+	state.active = true
+	state.notifyLocked()
 }

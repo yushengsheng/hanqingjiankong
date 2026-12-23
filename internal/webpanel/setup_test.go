@@ -242,9 +242,9 @@ func TestSetupSecurityRejectsUnsafeTransportAndStrictJSON(t *testing.T) {
 		`{"Username":"owner","password":"a-private-password-123","password_confirm":"a-private-password-123"}`,
 		`{"username":"owner","password":null,"password_confirm":null}`,
 		`{"username":"owner","password":"a-private-password-123","password_confirm":"different-password"}`,
-		`{"username":"owner","password":"short","password_confirm":"short"}`,
-		`{"username":"space name","password":"a-private-password-123","password_confirm":"a-private-password-123"}`,
-		strings.TrimSuffix(good, "}") + `,"other":1}`, good + `{}`, strings.Repeat(" ", 5000) + good,
+		`{"username":"","password":"short","password_confirm":"short"}`,
+		`{"username":"space name","password":"","password_confirm":""}`,
+		strings.TrimSuffix(good, "}") + `,"other":1}`, good + `{}`, strings.Repeat(" ", maxJSONBodyBytes+1) + good,
 	} {
 		router, auth, _, token := setupFixture(t, func(Auth) (http.Handler, error) { return http.NotFoundHandler(), nil })
 		if w := setupRequest(router, "POST", "/api/setup", token, body); w.Code != 400 {

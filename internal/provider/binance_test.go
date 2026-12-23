@@ -79,6 +79,8 @@ func TestBinanceAnchorRejectsMalformedBar(t *testing.T) {
 		`[[1792159200000,"0","0","0","NaN","1",1792159259999]]`,
 		`[[1792159200000,"0","0","0",100,"1",1792159259999]]`,
 		`[[1792159200000,"0","0","0","100"]]`,
+		`[[1792159200000,"0","0","0","100","1",1792159259999],null]`,
+		`[[1792159200000,"0","0","0","100","1",1792159259999],[1792159200000,"0","0","0","100"]]`,
 	} {
 		t.Run(body, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }))

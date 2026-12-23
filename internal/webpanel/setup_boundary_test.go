@@ -13,18 +13,20 @@ import (
 	"testing"
 )
 
-func TestSetupPasswordAndUsernameBoundaries(t *testing.T) {
+func TestSetupAcceptsUnrestrictedNonEmptyCredentials(t *testing.T) {
 	cases := []struct {
 		name, username, password string
 		status                   int
 	}{
-		{"minimum", "a", "0123456789abcdef", 201},
-		{"maximum", strings.Repeat("u", 40), strings.Repeat("x", 256), 201},
-		{"utf8-minimum", "owner", "密密密密密码", 201},
-		{"too-long", "owner", strings.Repeat("x", 257), 400},
-		{"utf8-too-long", "owner", strings.Repeat("密", 86), 400},
-		{"username-too-long", strings.Repeat("u", 41), "0123456789abcdef", 400},
-		{"username-underscore-dash", "owner_name-1", "0123456789abcdef", 201},
+		{"single-character-password", "a", "x", 201},
+		{"unicode-and-symbols", "账户 @.🔒", "密", 201},
+		{"over-former-password-limit", "owner", strings.Repeat("x", 257), 201},
+		{"long-utf8-password", "owner", strings.Repeat("密", 2000), 201},
+		{"long-username", strings.Repeat("用户!", 40), "x", 201},
+		{"username-whitespace", " 账户 @ ", "x", 201},
+		{"whitespace-credentials", " ", " ", 201},
+		{"empty-username", "", "x", 400},
+		{"empty-password", "owner", "", 400},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -38,6 +40,37 @@ func TestSetupPasswordAndUsernameBoundaries(t *testing.T) {
 				if err != nil || !exists || !auth.verify(tc.username, tc.password) {
 					t.Fatal("password readback failed")
 				}
+			} else if _, err := os.Lstat(authPath); !os.IsNotExist(err) {
+				t.Fatal("rejected credentials were persisted")
+			}
+		})
+	}
+}
+
+func TestSetupUnrestrictedCredentialsCanLogIn(t *testing.T) {
+	for _, tc := range []struct {
+		name, username, password string
+	}{
+		{"padded-username-short-password", " 账户 @🔒 ", "x"},
+		{"long-credentials", strings.Repeat("用户", 40), strings.Repeat("密", 2000)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			panel, _ := setupPanel(t)
+			router, _, _, token := setupFixture(t, func(auth Auth) (http.Handler, error) {
+				panel.opt.Auth = auth
+				return panel, nil
+			})
+			body, _ := json.Marshal(map[string]string{"username": tc.username, "password": tc.password, "password_confirm": tc.password})
+			if w := setupRequest(router, "POST", "/api/setup", token, string(body)); w.Code != 201 {
+				t.Fatalf("setup status=%d", w.Code)
+			}
+			body, _ = json.Marshal(map[string]string{"username": tc.username, "password": tc.password})
+			w := setupRequest(router, "POST", "/api/login", "", string(body))
+			if w.Code != 200 || len(w.Result().Cookies()) != 1 {
+				t.Fatalf("chosen credentials did not log in: status=%d", w.Code)
+			}
+			if response := request(panel, "GET", "/api/settings", "", w.Result().Cookies()[0], ""); response.Code != 200 {
+				t.Fatalf("authenticated settings status=%d", response.Code)
 			}
 		})
 	}
@@ -143,7 +176,7 @@ func TestSetupAssetsStillLoadAfterAnotherClientFinishes(t *testing.T) {
 	if w := setupRequest(s, "POST", "/api/setup", token, body); w.Code != 201 {
 		t.Fatal("setup failed")
 	}
-	for _, path := range []string{"/setup.js", "/setup.css"} {
+	for _, path := range []string{"/setup.js", "/setup.css", logoPath} {
 		if w := setupRequest(s, "GET", path, "", ""); w.Code != 200 {
 			t.Errorf("in-flight setup page lost asset %s: %d", path, w.Code)
 		}
@@ -152,7 +185,7 @@ func TestSetupAssetsStillLoadAfterAnotherClientFinishes(t *testing.T) {
 
 func TestSetupAssetsAreIsolatedPrivateAndNoInline(t *testing.T) {
 	s, _, _, token := setupFixture(t, func(Auth) (http.Handler, error) { t.Fatal("setup page must not construct panel"); return nil, nil })
-	for _, path := range []string{"/", "/setup.js", "/setup.css"} {
+	for _, path := range []string{"/", "/setup.js", "/setup.css", logoPath} {
 		w := setupRequest(s, "GET", path, "", "")
 		if w.Code != 200 {
 			t.Errorf("asset %s=%d", path, w.Code)
@@ -163,11 +196,17 @@ func TestSetupAssetsAreIsolatedPrivateAndNoInline(t *testing.T) {
 		if strings.Contains(w.Body.String(), token) {
 			t.Fatal("token rendered to public asset")
 		}
+		if path == logoPath && (w.Header().Get("Content-Type") != "image/png" || !bytes.Equal(w.Body.Bytes(), logoPNG)) {
+			t.Fatal("setup logo does not match the embedded PNG")
+		}
+		if path == "/" && !strings.Contains(w.Header().Get("Content-Security-Policy"), "img-src 'self'") {
+			t.Fatal("setup page must allow local images")
+		}
 		if path == "/" && (strings.Contains(w.Body.String(), "<script>") || strings.Contains(w.Body.String(), "<style>") || strings.Contains(w.Body.String(), "app.js")) {
 			t.Fatal("setup loaded main app or inline code")
 		}
 	}
-	for _, path := range []string{"/app.js", "/app.css", "/assets/index.html", "/api/session", "/api/login", "/api/spot-extreme-symbols", "/api/stock-extreme-symbols"} {
+	for _, path := range []string{"/app.js", "/app.css", "/assets/index.html", "/api/session", "/api/login", "/api/status", "/api/settings"} {
 		if w := setupRequest(s, "GET", path, "", ""); w.Code != 503 {
 			t.Errorf("uninitialized route %s=%d", path, w.Code)
 		}

@@ -2,117 +2,59 @@ package runtime
 
 import (
 	"context"
+	"net/http"
+
 	"marketwatch/internal/config"
-	"marketwatch/internal/model"
 	"marketwatch/internal/monitor"
 	"marketwatch/internal/provider"
-	"net/http"
-	"reflect"
-	"time"
 )
 
-// ConfigWatchlist includes observation-only symbols and supports legacy rules.
+// ConfigWatchlist includes observation-only symbols.
 func ConfigWatchlist(cfg config.Config) []monitor.WatchSymbol {
-	list := []monitor.WatchSymbol{}
-	seen := map[monitor.WatchSymbol]bool{}
-	add := func(market, symbol string) {
-		w := monitor.WatchSymbol{Market: market, Symbol: symbol}
-		if !seen[w] {
-			seen[w] = true
-			list = append(list, w)
-		}
+	if cfg.Markets == nil {
+		return nil
 	}
-	if cfg.Markets != nil {
-		for _, s := range cfg.Markets.Binance.Symbols {
-			add("binance", s)
-		}
-		for _, s := range cfg.Markets.Alpaca.Symbols {
-			add("alpaca", s)
-		}
-	} else {
-		for _, r := range cfg.Rules {
-			add(r.Market, r.Symbol)
-		}
+	m := cfg.Markets
+	list := make([]monitor.WatchSymbol, 0, len(m.Binance.Symbols)+len(m.Alpaca.Symbols))
+	for _, symbol := range m.Binance.Symbols {
+		list = append(list, monitor.WatchSymbol{Market: "binance", Symbol: symbol})
+	}
+	for _, symbol := range m.Alpaca.Symbols {
+		list = append(list, monitor.WatchSymbol{Market: "alpaca", Symbol: symbol})
 	}
 	return list
-}
-
-type missingCredentialFeed struct{}
-
-func (missingCredentialFeed) Latest(context.Context, string) (model.Quote, error) {
-	return model.Quote{}, provider.ErrCredentialsMissing
-}
-func (missingCredentialFeed) Anchor(context.Context, string, time.Time, time.Duration) (model.Quote, error) {
-	return model.Quote{}, provider.ErrCredentialsMissing
 }
 
 // FeedRunner is implemented by network feeds whose lifetime belongs to a generation.
 type FeedRunner interface{ Run(context.Context) error }
 
-// RunnableFeeds collects shared pointer instances once without starting them.
-func RunnableFeeds(groups ...map[string]monitor.Feed) []FeedRunner {
-	runners := []FeedRunner{}
-	seen := map[monitor.Feed]bool{}
-	for _, group := range groups {
-		for _, feed := range group {
-			runner, ok := feed.(FeedRunner)
-			if !ok {
-				continue
-			}
-			if reflect.TypeOf(feed).Comparable() {
-				if seen[feed] {
-					continue
-				}
-				seen[feed] = true
-			}
+func RunnableFeeds(feeds map[string]monitor.Feed) []FeedRunner {
+	var runners []FeedRunner
+	for _, feed := range feeds {
+		if runner, ok := feed.(FeedRunner); ok {
 			runners = append(runners, runner)
 		}
 	}
 	return runners
 }
 
-// BuildFeeds keeps public reference data out of the alert feeds.
-func BuildFeeds(cfg config.Config, client *http.Client, lookup func(string) string) (map[string]monitor.Feed, map[string]monitor.Feed) {
+// BuildFeeds shares the selected market sources between observation and alerts.
+func BuildFeeds(cfg config.Config, client *http.Client) map[string]monitor.Feed {
+	feeds := make(map[string]monitor.Feed, 2)
+	if cfg.Markets == nil {
+		return feeds
+	}
 	cfg = config.WithProviderDefaults(cfg)
-	alerts := map[string]monitor.Feed{}
-	observations := map[string]monitor.Feed{}
-	for _, w := range ConfigWatchlist(cfg) {
-		if observations[w.Market] != nil {
-			continue
-		}
-		switch w.Market {
-		case "binance":
-			f := provider.NewBinance(cfg.Binance.BaseURL, client)
-			alerts[w.Market] = f
-			observations[w.Market] = f
-		case "alpaca":
-			if cfg.EquitySource == "binance_stocks" {
-				symbols := []string{}
-				for _, stock := range ConfigWatchlist(cfg) {
-					if stock.Market == "alpaca" {
-						symbols = append(symbols, stock.Symbol)
-					}
-				}
-				f := provider.NewBinanceStocks(cfg.Binance.StocksWSURL, symbols)
-				alerts[w.Market], observations[w.Market] = f, f
-				continue
-			}
-			if cfg.EquitySource == "binance_futures" {
-				f := provider.NewBinanceEquity(cfg.Binance.FuturesURL, client)
-				alerts[w.Market] = f
-				observations[w.Market] = f
-				continue
-			}
-			key, secret := lookup(cfg.Alpaca.KeyEnv), lookup(cfg.Alpaca.SecretEnv)
-			if key == "" || secret == "" {
-				alerts[w.Market] = missingCredentialFeed{}
-				observations[w.Market] = provider.NewYahooObservation(client)
-			} else {
-				f := provider.NewAlpaca(cfg.Alpaca.DataURL, cfg.Alpaca.TradingURL, key, secret, cfg.Alpaca.Feed, client)
-				alerts[w.Market] = f
-				observations[w.Market] = f
-			}
+	if len(cfg.Markets.Binance.Symbols) > 0 {
+		feeds["binance"] = provider.NewBinance(cfg.Binance.BaseURL, client)
+	}
+	if symbols := cfg.Markets.Alpaca.Symbols; len(symbols) > 0 {
+		switch cfg.EquitySource {
+		case "binance_stocks":
+			feeds["alpaca"] = provider.NewBinanceStocks(cfg.Binance.StocksWSURL, symbols)
+		case "binance_futures":
+			feeds["alpaca"] = provider.NewBinanceEquity(cfg.Binance.FuturesURL, client)
 		}
 	}
-	return alerts, observations
+	return feeds
 }

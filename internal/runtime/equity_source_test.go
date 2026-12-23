@@ -29,21 +29,14 @@ func (f fixtureOnlyTransport) RoundTrip(r *http.Request) (*http.Response, error)
 	return f.base.RoundTrip(r)
 }
 
-func TestBuildFeedsBinanceEquityWithoutCredentialLookup(t *testing.T) {
-	cfg, err := config.Parse([]byte("equity_source: binance_futures\nmarkets:\n  alpaca:\n    symbols: [QQQ]\n    strategies: []\nalerts: []\n"))
+func TestBuildFeedsBinanceEquity(t *testing.T) {
+	cfg, err := config.Parse([]byte("equity_source: binance_futures\nmarkets:\n  alpaca:\n    symbols: [QQQ]\nalerts: []\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	calls := 0
-	alerts, observations := BuildFeeds(cfg, &http.Client{Timeout: time.Second}, func(string) string { calls++; return "" })
-	if calls != 0 {
-		t.Fatalf("Binance equity consulted Alpaca credentials %d times", calls)
-	}
-	if _, ok := alerts["alpaca"].(*provider.BinanceEquity); !ok {
-		t.Fatalf("wrong alert source %T", alerts["alpaca"])
-	}
-	if alerts["alpaca"] != observations["alpaca"] {
-		t.Fatal("observation and alert sources differ")
+	feeds := BuildFeeds(cfg, &http.Client{Timeout: time.Second})
+	if _, ok := feeds["alpaca"].(*provider.BinanceEquity); !ok {
+		t.Fatalf("wrong alert source %T", feeds["alpaca"])
 	}
 }
 
@@ -67,7 +60,7 @@ func TestBinanceEquityNoKeysObservationAndHourTick(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	cfg, err := config.Parse([]byte("equity_source: binance_futures\nmarkets:\n  alpaca:\n    symbols: [QQQ]\n    strategies: []\nendpoints: [{id: desk, name: Desk, url_env: DESK_URL, headers_env: DESK_HEADERS}]\nalerts:\n  - market: alpaca\n    symbol: QQQ\n    strategies: [{id: hour, window: 1h, threshold_percent: 50, direction: both, webhook_id: desk}]\n"))
+	cfg, err := config.Parse([]byte("equity_source: binance_futures\nmarkets:\n  alpaca:\n    symbols: [QQQ]\nendpoints: [{id: desk, name: Desk, url_env: DESK_URL, headers_env: DESK_HEADERS}]\nalerts:\n  - market: alpaca\n    symbol: QQQ\n    strategies: [{id: hour, window: 1h, threshold_percent: 50, direction: both, webhook_id: desk}]\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,13 +68,13 @@ func TestBinanceEquityNoKeysObservationAndHourTick(t *testing.T) {
 	fixtureURL, _ := url.Parse(srv.URL)
 	client := srv.Client()
 	client.Transport = fixtureOnlyTransport{host: fixtureURL.Host, base: client.Transport}
-	alerts, observations := BuildFeeds(cfg, client, func(string) string { t.Error("unexpected credentials lookup"); return "" })
+	feeds := BuildFeeds(cfg, client)
 	db, err := store.Open(filepath.Join(t.TempDir(), "fixture.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	m, err := monitor.New(monitor.Options{Store: db, Rules: cfg.Rules, Watchlist: ConfigWatchlist(cfg), Feeds: alerts, ObservationFeeds: observations, DryRun: true, TTL: time.Minute, HistoryRetention: cfg.HistoryRetention, RequestTimeout: time.Second, MaxAttempts: 1, RetryInterval: time.Second})
+	m, err := monitor.New(monitor.Options{Store: db, Rules: cfg.Rules, Watchlist: ConfigWatchlist(cfg), Feeds: feeds, DryRun: true, TTL: time.Minute, HistoryRetention: cfg.HistoryRetention, RequestTimeout: time.Second, MaxAttempts: 1, RetryInterval: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +90,7 @@ func TestBinanceEquityNoKeysObservationAndHourTick(t *testing.T) {
 	if err != nil || stats["events"] != 0 {
 		t.Fatalf("unexpected alerts: %v %v", stats, err)
 	}
-	if _, err := observations["alpaca"].Latest(context.Background(), "NOTLISTED"); err == nil {
+	if _, err := feeds["alpaca"].Latest(context.Background(), "NOTLISTED"); err == nil {
 		t.Fatal("unknown equity observation reported success")
 	}
 }

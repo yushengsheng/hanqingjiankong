@@ -17,6 +17,7 @@ const requestTimeout = 10 * time.Second
 const maxResponseBytes = 1 << 20
 
 var errResponse = errors.New("invalid market provider response")
+var errMarketRequest = errors.New("market request failed")
 
 func noRedirectClient(client *http.Client) *http.Client {
 	if client == nil {
@@ -30,33 +31,37 @@ func noRedirectClient(client *http.Client) *http.Client {
 	return &copy
 }
 
-func getJSON(ctx context.Context, client *http.Client, base, path string, query url.Values, headers http.Header, out any) error {
+func getJSON(ctx context.Context, client *http.Client, base, path string, query url.Values, out any) error {
+	address := strings.TrimRight(base, "/") + path + "?" + query.Encode()
+	return readJSON(ctx, client, address, maxResponseBytes, out)
+}
+
+func readJSON(ctx context.Context, client *http.Client, address string, limit int64, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+path+"?"+query.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return errors.New("invalid market request")
 	}
-	req.Header = headers.Clone()
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return fmt.Errorf("market request failed: %w", ctx.Err())
 		}
-		return errors.New("market request failed")
+		return errMarketRequest
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return statusError(resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		if ctx.Err() != nil {
 			return fmt.Errorf("market response failed: %w", ctx.Err())
 		}
 		return errResponse
 	}
-	if len(body) > maxResponseBytes || json.Unmarshal(body, out) != nil {
+	if int64(len(body)) > limit || json.Unmarshal(body, out) != nil {
 		return errResponse
 	}
 	return nil

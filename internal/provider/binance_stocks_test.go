@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -83,8 +84,8 @@ func TestBinanceStocksRejectsInvalidBBO(t *testing.T) {
 			tc.change(m)
 			raw, _ := json.Marshal(map[string]any{"stream": tc.stream, "data": m})
 			b.receive(raw)
-			if len(b.quotes) != 0 {
-				t.Fatalf("invalid quote cached: %+v", b.quotes)
+			if state := b.states["QQQ"]; state.quote != (model.Quote{}) || state.active {
+				t.Fatalf("invalid quote cached: %+v", state.quote)
 			}
 		})
 	}
@@ -93,7 +94,7 @@ func TestBinanceStocksRejectsInvalidBBO(t *testing.T) {
 	for _, raw := range []string{`null`, `{`, `{"stream":"QQQ@quote","data":null}`} {
 		b.receive([]byte(raw))
 	}
-	if len(b.quotes) != 0 {
+	if b.states["QQQ"].quote != (model.Quote{}) {
 		t.Fatal("malformed payload cached")
 	}
 }
@@ -118,6 +119,129 @@ func stockReceive(b *BinanceStocks, stream string, data any) {
 	raw, _ := json.Marshal(map[string]any{"stream": stream, "data": data})
 	b.receive(raw)
 }
+
+func TestStockWaitersFollowTheirSymbol(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := NewBinanceStocks("wss://example.invalid", []string{"QQQ", "AAPL", "SPY"})
+		b.running = true
+		b.setConnectedLocked(true)
+		wait := func(symbol string) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				_, err := b.Latest(t.Context(), symbol)
+				done <- err
+			}()
+			return done
+		}
+		a, bbo, halted, offline := wait("QQQ"), wait("QQQ"), wait("AAPL"), wait("SPY")
+		synctest.Wait()
+		channel := b.states["AAPL"].changed
+		stamp := time.Now().UnixMilli()
+		stockReceive(b, "QQQ@quote", stockBBO("QQQ", stamp))
+		synctest.Wait()
+		if <-a != nil || <-bbo != nil || b.states["QQQ"].changed != nil {
+			t.Fatal("quote must release both subscribers without keeping an idle channel")
+		}
+		if channel == nil || channel != b.states["AAPL"].changed {
+			t.Fatal("a different symbol woke the pending lookup")
+		}
+		stockReceive(b, "AAPL@tradingStatus", map[string]any{"e": "tradingStatus", "symbol": "AAPL", "status": "TRADING_HALTED", "time": stamp})
+		if !errors.Is(<-halted, ErrMarketHalted) {
+			t.Fatal("a halt must release pending lookups before a first quote")
+		}
+		b.mu.Lock()
+		b.setConnectedLocked(false)
+		b.mu.Unlock()
+		if !errors.Is(<-offline, ErrStreamDisconnected) {
+			t.Fatal("disconnect left a pending lookup")
+		}
+	})
+}
+
+func TestBinanceStocksSessionWithoutQuotes(t *testing.T) {
+	b := NewBinanceStocks("wss://example.invalid", []string{"QQQ", "AAPL"})
+	b.connected = true
+	start := time.Now()
+	b.receive([]byte(`{"stream":"price","data":{"e":"price","rates":[
+		{"s":"QQQ","mp":"C","t":null,"p":"123","pc":"987","lrc":"104.5000","prc":"102"},
+		{"s":"AAPL","mp":"C","t":1700000000000,"lrc":"25","prc":null},
+		{"s":"OTHER","mp":"C","lrc":"888"}
+	]}}`))
+	got := b.StockSession("QQQ")
+	if got.Close != 104.5 || got.PreviousClose != 102 || got.Phase != "C" || got.ReceivedAt.Location() != time.UTC ||
+		got.ReceivedAt.Before(start) || got.ReceivedAt.After(time.Now()) {
+		t.Fatalf("closed session without BBO: %+v", got)
+	}
+	if a := b.StockSession("AAPL"); a.Close != 25 || a.PreviousClose != 0 || a.ReceivedAt != got.ReceivedAt {
+		t.Fatalf("latest trade timestamp substituted for snapshot time: %+v", a)
+	}
+	if b.StockSession("OTHER") != (model.StockSession{}) || b.states["QQQ"].quote != (model.Quote{}) || b.states["AAPL"].quote != (model.Quote{}) {
+		t.Fatal("session leaked untracked symbol or created an alert quote")
+	}
+	b.connected = false
+	if b.StockSession("QQQ") != (model.StockSession{}) {
+		t.Fatal("disconnected snapshot was published")
+	}
+	b.connected = true
+	got.ReceivedAt = time.Now().Add(-2 * time.Minute)
+	b.states["QQQ"].session = got
+	stockReceive(b, "price", map[string]any{"e": "price", "rates": []any{map[string]any{"s": "AAPL", "mp": "C", "lrc": "26"}}})
+	if b.StockSession("QQQ") != got {
+		t.Fatal("snapshot expired between rotating batches")
+	}
+	got.ReceivedAt = time.Now().Add(-10*time.Minute - time.Second)
+	b.states["QQQ"].session = got
+	if b.StockSession("QQQ") != (model.StockSession{}) {
+		t.Fatal("stale snapshot survived missed price pushes")
+	}
+}
+
+func TestBinanceStocksSessionCloseRollover(t *testing.T) {
+	b := NewBinanceStocks("wss://example.invalid", []string{"QQQ"})
+	b.connected = true
+	stamp := time.Now().Add(-time.Second).UnixMilli()
+	stockReceive(b, "QQQ@quote", stockBBO("QQQ", stamp))
+	push := func(phase string, last, prior, today any) model.StockSession {
+		rate := map[string]any{"s": "QQQ", "mp": phase, "lrc": last, "prc": prior, "tc": today, "t": stamp}
+		stockReceive(b, "price", map[string]any{"e": "price", "rates": []any{rate}})
+		return b.StockSession("QQQ")
+	}
+	if s := push("O", "121", "120", nil); s.Close != 121 || s.PreviousClose != 120 || s.Phase != "O" {
+		t.Fatalf("in-session reference pair: %+v", s)
+	}
+	stockReceive(b, "calendar", map[string]any{"e": "calendar", "to": "POST_MARKET", "ts": stamp})
+	if b.StockSession("QQQ") != (model.StockSession{}) {
+		t.Fatal("pre-transition pair was retained in the new phase")
+	}
+	stockReceive(b, "price", map[string]any{"e": "price", "rates": []any{map[string]any{"s": "QQQ", "mp": "O", "lrc": "121", "t": stamp - 1000}}})
+	if b.StockSession("QQQ") != (model.StockSession{}) {
+		t.Fatal("older market phase overrode a current transition")
+	}
+	for _, phase := range []string{"POST", "C"} {
+		if s := push(phase, "121", "120", "122"); s != (model.StockSession{}) {
+			t.Fatalf("old session reported as today's close during %s", phase)
+		}
+	}
+	if s := push("POST", "121", "120", nil); s != (model.StockSession{}) {
+		t.Fatal("retained close used before today's final close arrived")
+	}
+	if s := push("POST", "122", "121", "122.00"); s.Close != 122 || s.PreviousClose != 121 || s.Phase != "POST" {
+		t.Fatalf("final close rejected: %+v", s)
+	}
+	for _, bad := range []any{nil, "", "0", "-1", "NaN", "1e999", map[string]any{}} {
+		if got := push("O", bad, "121", nil); got != (model.StockSession{}) {
+			t.Fatalf("invalid close accepted: %+v", got)
+		}
+	}
+	if got := push("O", "122", "NaN", nil); got.PreviousClose != 0 || got.Close != 122 {
+		t.Fatalf("bad previous close poisoned the current one: %+v", got)
+	}
+	q, err := b.Latest(context.Background(), "QQQ")
+	if err != nil || q.Price != 101 || q.Time.UnixMilli() != stamp || q.Bid != 100 || q.Ask != 102 {
+		t.Fatalf("session data changed monitor BBO: %+v %v", q, err)
+	}
+}
+
 func TestBinanceStocksPhaseAndHaltGuards(t *testing.T) {
 	b := NewBinanceStocks("ws://127.0.0.1/equity", []string{"QQQ", "AAPL"})
 	b.connected = true
@@ -157,19 +281,21 @@ func TestBinanceStocksPhaseAndHaltGuards(t *testing.T) {
 
 func TestBinanceStocksReconnectInvalidatesOldQuotes(t *testing.T) {
 	var connections atomic.Int32
+	dropFirst := make(chan struct{}, 1)
 	second := make(chan struct{})
-	release := make(chan struct{})
-	defer close(release)
+	defer close(dropFirst)
 	base := stockServer(t, func(c *websocket.Conn, r *http.Request) {
 		n := connections.Add(1)
 		if n == 1 {
+			_ = c.WriteMessage(websocket.TextMessage, []byte(`{"stream":"price","data":{"e":"price","rates":[{"s":"QQQ","mp":"O","lrc":"98"}]}}`))
 			_ = stockSend(c, "QQQ@quote", stockBBO("QQQ", time.Now().Add(-time.Second).UnixMilli()))
-			time.Sleep(50 * time.Millisecond)
+			<-dropFirst
 			return
 		}
 		if n == 2 {
-			close(second)
-			<-release
+			// Wait for the client's reader, not just the HTTP upgrade.
+			c.SetPongHandler(func(string) error { close(second); return nil })
+			_ = c.WriteMessage(websocket.PingMessage, nil)
 		}
 		for {
 			if _, _, err := c.ReadMessage(); err != nil {
@@ -184,6 +310,10 @@ func TestBinanceStocksReconnectInvalidatesOldQuotes(t *testing.T) {
 	if _, err := b.Latest(ctx, "QQQ"); err != nil {
 		t.Fatal(err)
 	}
+	if b.StockSession("QQQ").Close != 98 {
+		t.Fatal("session missing on first connection")
+	}
+	dropFirst <- struct{}{}
 	select {
 	case <-second:
 	case <-time.After(2 * time.Second):
@@ -194,6 +324,9 @@ func TestBinanceStocksReconnectInvalidatesOldQuotes(t *testing.T) {
 	q, err := b.Latest(ctx2, "QQQ")
 	if err == nil || q.Price != 101 {
 		t.Fatalf("old price became fresh: %+v %v", q, err)
+	}
+	if b.StockSession("QQQ") != (model.StockSession{}) {
+		t.Fatal("old session became fresh on reconnect")
 	}
 }
 
@@ -242,9 +375,7 @@ func TestBinanceStocksCachedQuoteExpires(t *testing.T) {
 	b := NewBinanceStocks("ws://127.0.0.1", []string{"QQQ"})
 	b.connected = true
 	stockReceive(b, "QQQ@quote", stockBBO("QQQ", time.Now().Add(-time.Second).UnixMilli()))
-	q := b.quotes["QQQ"]
-	q.Time = time.Now().Add(-time.Minute)
-	b.quotes["QQQ"] = q
+	b.states["QQQ"].quote.Time = time.Now().Add(-time.Minute)
 	if q, err := b.Latest(context.Background(), "QQQ"); err == nil || q.Price != 101 {
 		t.Fatalf("expired quote accepted: %+v %v", q, err)
 	}
@@ -354,10 +485,10 @@ func TestBinanceStocksEmptyAndRestartPendingAreOffline(t *testing.T) {
 		t.Fatalf("empty stock stream started: %v", err)
 	}
 	b = NewBinanceStocks("ws://127.0.0.1", []string{"QQQ"})
-	b.connected = true
-	b.attempted = true
-	b.active = make(map[string]bool)
-	b.quotes["QQQ"] = model.Quote{Price: 101, Time: time.Now().Add(-time.Second)}
+	b.setConnectedLocked(true)
+	stockReceive(b, "QQQ@quote", stockBBO("QQQ", time.Now().Add(-time.Second).UnixMilli()))
+	b.setConnectedLocked(false)
+	b.setConnectedLocked(true)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	if _, err := b.Latest(ctx, "QQQ"); !errors.Is(err, ErrStreamDisconnected) {

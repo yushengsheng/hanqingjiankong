@@ -71,7 +71,7 @@ func TestRestartAndDryRunSwitchKeepSeparatePersistentState(t *testing.T) {
 		t.Fatalf("restart duplicated dry event: %v", events)
 	}
 	cfg.DryRun = false
-	secrets := map[string]string{cfg.Webhook.URLEnv: receiver.URL}
+	secrets := map[string]string{cfg.Endpoints[0].URLEnv: receiver.URL}
 	if err := second.Apply(cfg, secrets, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -130,15 +130,15 @@ func TestApplyStopsOldSenderBeforeStartingReplacement(t *testing.T) {
 	cfg.DryRun = false
 	cfg.Webhook.AllowHTTP = true
 	cfg.Webhook.Timeout = 10 * time.Second
-	c := newController(t, cfg, map[string]string{cfg.Webhook.URLEnv: oldReceiver.URL})
+	c := newController(t, cfg, map[string]string{cfg.Endpoints[0].URLEnv: oldReceiver.URL})
 	runController(t, c)
 	select {
 	case <-oldStarted:
 	case <-time.After(3 * time.Second):
 		t.Fatal("old sender did not start")
 	}
-	cfg.Rules[0].Threshold = 6
-	if err := c.Apply(cfg, map[string]string{cfg.Webhook.URLEnv: newReceiver.URL}, nil); err != nil {
+	cfg.Alerts[0].Strategies[0].Threshold = 6
+	if err := c.Apply(cfg, map[string]string{cfg.Endpoints[0].URLEnv: newReceiver.URL}, nil); err != nil {
 		t.Fatal(err)
 	}
 	select {

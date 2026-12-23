@@ -7,7 +7,6 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
-	"regexp"
 )
 
 const passwordRounds = 210000
@@ -25,8 +24,8 @@ func randomToken() (string, error) {
 	return hex.EncodeToString(b[:]), err
 }
 func MakeAuth(username, password string) (Auth, error) {
-	if !regexp.MustCompile(`^[A-Za-z0-9_-]{1,40}$`).MatchString(username) || len(password) < 16 || len(password) > 256 {
-		return Auth{}, errors.New("用户名无效，密码需16至256字节")
+	if username == "" || password == "" {
+		return Auth{}, errors.New("用户名和密码不能为空")
 	}
 	salt, err := randomToken()
 	if err != nil {
@@ -44,9 +43,6 @@ func (a Auth) valid() bool {
 	return a.Username != "" && e1 == nil && e2 == nil && len(salt) == 32 && len(hash) == 32
 }
 func (a Auth) verify(username, password string) bool {
-	if len(password) > 256 {
-		return false
-	}
 	key, err := pbkdf2.Key(sha256.New, password, []byte(a.Salt), passwordRounds, 32)
 	if err != nil {
 		return false

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,17 +13,29 @@ import (
 	"marketwatch/internal/model"
 )
 
-const minimalYAML = `rules:
-  - id: btc-short
-    market: binance
+const minimalYAML = `markets:
+  binance:
+    symbols: [BTCUSDT]
+endpoints:
+  - id: main
+    name: Main
+    url_env: MARKET_WEBHOOK_URL
+    headers_env: MARKET_WEBHOOK_HEADERS
+alerts:
+  - market: binance
     symbol: BTCUSDT
-    window: 1m
-    threshold_percent: 5
-    direction: both
+    strategies:
+` + minimalCondition
+
+const minimalCondition = `      - id: btc-short
+        webhook_id: main
+        window: 1m
+        threshold_percent: 5
+        direction: both
 `
 
 func TestParseAndMarshalRoundTrip(t *testing.T) {
-	input := []byte("dry_run: true\nrules:\n  - id: btc\n    market: binance\n    symbol: BTCUSDT\n    window: 7d\n    direction: both\n    threshold_percent: 5\n")
+	input := []byte(strings.Replace(minimalYAML, "window: 1m", "window: 7d", 1))
 	cfg, err := Parse(input)
 	if err != nil {
 		t.Fatal(err)
@@ -63,32 +77,34 @@ history_retention: 32d
 database: ./custom.db
 binance:
   base_url: http://127.0.0.1:8080
-alpaca:
-  data_url: https://data.example.com/v2
-  trading_url: http://[::1]:8000
-  key_env: TEST_KEY
-  secret_env: TEST_SECRET
-  feed: sip
 webhook:
-  url_env: TEST_WEBHOOK
-  headers_env: TEST_HEADERS
   timeout: 3s
   ttl: 1h
   max_attempts: 3
   retry_interval: 1m
   allow_http: true
   retry_unsafe: true
-rules:
-  - id: stock-week
-    market: alpaca
+markets:
+  alpaca:
+    symbols: [BRK.B]
+endpoints:
+  - id: main
+    name: Main
+    url_env: TEST_WEBHOOK
+    headers_env: TEST_HEADERS
+alerts:
+  - market: alpaca
     symbol: BRK.B
-    window: 7d
-    threshold_percent: 2.5
-    direction: down
-    cooldown: 1d
-    reset_ratio: 0.4
-    anchor_tolerance: 1h
-    max_price_age: 1m
+    strategies:
+      - id: stock-week
+        webhook_id: main
+        window: 7d
+        threshold_percent: 2.5
+        direction: down
+        cooldown: 1d
+        reset_ratio: 0.4
+        anchor_tolerance: 1h
+        max_price_age: 1m
 `
 	got, err := Load(configFile(t, content))
 	if err != nil {
@@ -97,13 +113,13 @@ rules:
 	if got.DryRun || got.Database != "./custom.db" || got.PollInterval != time.Minute || got.RequestTimeout != time.Second || got.HistoryRetention != 32*24*time.Hour {
 		t.Fatalf("configured settings not preserved: %+v", got)
 	}
-	if got.Binance.BaseURL != "http://127.0.0.1:8080" || got.Alpaca.DataURL != "https://data.example.com/v2" || got.Alpaca.TradingURL != "http://[::1]:8000" || got.Alpaca.KeyEnv != "TEST_KEY" || got.Alpaca.SecretEnv != "TEST_SECRET" || got.Alpaca.Feed != "sip" {
+	if got.Binance.BaseURL != "http://127.0.0.1:8080" {
 		t.Fatalf("configured providers not preserved: %+v", got)
 	}
-	if got.Webhook.URLEnv != "TEST_WEBHOOK" || got.Webhook.HeadersEnv != "TEST_HEADERS" || got.Webhook.Timeout != 3*time.Second || got.Webhook.TTL != time.Hour || got.Webhook.MaxAttempts != 3 || got.Webhook.RetryInterval != time.Minute || !got.Webhook.AllowHTTP || !got.Webhook.RetryUnsafe {
+	if got.Endpoints[0].URLEnv != "TEST_WEBHOOK" || got.Endpoints[0].HeadersEnv != "TEST_HEADERS" || got.Webhook.Timeout != 3*time.Second || got.Webhook.TTL != time.Hour || got.Webhook.MaxAttempts != 3 || got.Webhook.RetryInterval != time.Minute || !got.Webhook.AllowHTTP || !got.Webhook.RetryUnsafe {
 		t.Fatalf("configured webhook not preserved: %+v", got.Webhook)
 	}
-	want := model.Rule{ID: "stock-week", Market: "alpaca", Symbol: "BRK.B", Window: 7 * 24 * time.Hour, Threshold: 2.5, Direction: "down", Cooldown: 24 * time.Hour, ResetRatio: 0.4, AnchorTolerance: time.Hour, MaxPriceAge: time.Minute}
+	want := model.Rule{ID: "g-113b722e6d0531215ce848273da573eb43200ede41e7bf4c2ff93636e429016d", WebhookID: "main", Market: "alpaca", Symbol: "BRK.B", Window: 7 * 24 * time.Hour, Threshold: 2.5, Direction: "down", Cooldown: 24 * time.Hour, ResetRatio: 0.4, AnchorTolerance: time.Hour, MaxPriceAge: time.Minute}
 	if !reflect.DeepEqual(got.Rules, []model.Rule{want}) {
 		t.Fatalf("configured rule = %+v, want %+v", got.Rules, want)
 	}
@@ -113,20 +129,20 @@ func TestLoadRejectsNonStrictYAML(t *testing.T) {
 	cases := map[string]string{
 		"unknown root":                "poll_intervl: 1m\n" + minimalYAML,
 		"unknown binance":             "binance:\n  url: https://example.com\n" + minimalYAML,
-		"unknown alpaca":              "alpaca:\n  key: plaintext-secret\n" + minimalYAML,
+		"unknown endpoint":            strings.Replace(minimalYAML, "url_env:", "url:", 1),
 		"unknown webhook":             "webhook:\n  url: https://example.com\n" + minimalYAML,
-		"unknown rule":                minimalYAML + "    surprise: 123\n",
+		"unknown rule":                minimalYAML + "        surprise: 123\n",
 		"second document":             minimalYAML + "---\ndry_run: false\n",
 		"empty second document":       minimalYAML + "---\n",
 		"duplicate keys":              "dry_run: true\ndry_run: false\n" + minimalYAML,
-		"malformed YAML":              "rules: [\n",
+		"malformed YAML":              "alerts: [\n",
 		"empty file":                  "",
 		"null document":               "null\n",
 		"null dry run":                "dry_run: null\n" + minimalYAML,
-		"null rules":                  "rules: null\n",
+		"null alerts":                 "markets: {}\nalerts: null\n",
 		"null nested":                 "webhook: null\n" + minimalYAML,
 		"null duration":               "poll_interval: null\n" + minimalYAML,
-		"null rule default":           minimalYAML + "    reset_ratio: null\n",
+		"null rule default":           minimalYAML + "        reset_ratio: null\n",
 		"numeric duration":            "poll_interval: 30\n" + minimalYAML,
 		"nonfinite day duration":      "history_retention: NaNd\n" + minimalYAML,
 		"overflow day duration":       "history_retention: 999999999999999999999d\n" + minimalYAML,
@@ -136,11 +152,11 @@ func TestLoadRejectsNonStrictYAML(t *testing.T) {
 		"legacy bool":                 "dry_run: no\n" + minimalYAML,
 		"numeric symbol":              strings.Replace(minimalYAML, "symbol: BTCUSDT", "symbol: 123", 1),
 		"numeric id":                  strings.Replace(minimalYAML, "id: btc-short", "id: 123", 1),
-		"boolean environment name":    "alpaca:\n  key_env: true\n" + minimalYAML,
+		"boolean environment name":    strings.Replace(minimalYAML, "MARKET_WEBHOOK_URL", "true", 1),
 		"sequence root":               "- rule\n",
 		"sequence instead of mapping": "binance: []\n" + minimalYAML,
 		"float attempts":              "webhook:\n  max_attempts: 1.9\n" + minimalYAML,
-		"yaml alias":                  "alpaca:\n  key_env: &auth KEY\n  secret_env: *auth\n" + minimalYAML,
+		"yaml alias":                  strings.Replace(strings.Replace(minimalYAML, "MARKET_WEBHOOK_URL", "&auth KEY", 1), "MARKET_WEBHOOK_HEADERS", "*auth", 1),
 	}
 	for name, content := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -154,13 +170,13 @@ func TestLoadRejectsNonStrictYAML(t *testing.T) {
 func TestLoadValidatesRules(t *testing.T) {
 	replace := func(old, value string) string { return strings.Replace(minimalYAML, old, value, 1) }
 	cases := map[string]string{
-		"missing rules":               "{}\n",
-		"empty rules":                 "rules: []\n",
+		"missing markets":             "{}\n",
+		"flat rules":                  "rules: []\n",
 		"empty id":                    replace("id: btc-short", "id: ''"),
 		"unsafe id":                   replace("id: btc-short", "id: ../escape"),
 		"spaced id":                   replace("id: btc-short", "id: 'btc short'"),
 		"overlong id":                 replace("id: btc-short", "id: "+strings.Repeat("x", 129)),
-		"duplicate id":                minimalYAML + strings.TrimPrefix(minimalYAML, "rules:\n"),
+		"duplicate id":                minimalYAML + minimalCondition,
 		"unknown market":              replace("market: binance", "market: kraken"),
 		"uppercase market":            replace("market: binance", "market: BINANCE"),
 		"empty symbol":                replace("symbol: BTCUSDT", "symbol: ''"),
@@ -169,7 +185,7 @@ func TestLoadValidatesRules(t *testing.T) {
 		"symbol query":                replace("symbol: BTCUSDT", "symbol: BTC?key=secret"),
 		"symbol whitespace":           replace("symbol: BTCUSDT", "symbol: 'BTC USDT'"),
 		"overlong symbol":             replace("symbol: BTCUSDT", "symbol: "+strings.Repeat("A", 65)),
-		"missing window":              replace("    window: 1m\n", ""),
+		"missing window":              replace("        window: 1m\n", ""),
 		"short window":                replace("window: 1m", "window: 59s"),
 		"long window":                 replace("window: 1m", "window: 30d1s"),
 		"long valid duration window":  replace("window: 1m", "window: 721h"),
@@ -178,23 +194,23 @@ func TestLoadValidatesRules(t *testing.T) {
 		"nan threshold":               replace("threshold_percent: 5", "threshold_percent: .nan"),
 		"infinite threshold":          replace("threshold_percent: 5", "threshold_percent: .inf"),
 		"negative infinite threshold": replace("threshold_percent: 5", "threshold_percent: -.inf"),
-		"missing threshold":           replace("    threshold_percent: 5\n", ""),
+		"missing threshold":           replace("        threshold_percent: 5\n", ""),
 		"unknown direction":           replace("direction: both", "direction: sideways"),
-		"missing direction":           replace("    direction: both\n", ""),
-		"zero reset":                  minimalYAML + "    reset_ratio: 0\n",
-		"one reset":                   minimalYAML + "    reset_ratio: 1\n",
-		"negative reset":              minimalYAML + "    reset_ratio: -0.1\n",
-		"nan reset":                   minimalYAML + "    reset_ratio: .nan\n",
-		"infinite reset":              minimalYAML + "    reset_ratio: .inf\n",
-		"negative cooldown":           minimalYAML + "    cooldown: -1m\n",
-		"zero tolerance":              minimalYAML + "    anchor_tolerance: 0s\n",
-		"negative tolerance":          minimalYAML + "    anchor_tolerance: -1m\n",
-		"zero freshness":              minimalYAML + "    max_price_age: 0s\n",
-		"negative freshness":          minimalYAML + "    max_price_age: -1m\n",
+		"missing direction":           replace("        direction: both\n", ""),
+		"zero reset":                  minimalYAML + "        reset_ratio: 0\n",
+		"one reset":                   minimalYAML + "        reset_ratio: 1\n",
+		"negative reset":              minimalYAML + "        reset_ratio: -0.1\n",
+		"nan reset":                   minimalYAML + "        reset_ratio: .nan\n",
+		"infinite reset":              minimalYAML + "        reset_ratio: .inf\n",
+		"negative cooldown":           minimalYAML + "        cooldown: -1m\n",
+		"zero tolerance":              minimalYAML + "        anchor_tolerance: 0s\n",
+		"negative tolerance":          minimalYAML + "        anchor_tolerance: -1m\n",
+		"zero freshness":              minimalYAML + "        max_price_age: 0s\n",
+		"negative freshness":          minimalYAML + "        max_price_age: -1m\n",
 		"retention equal coverage":    "history_retention: 3m\n" + minimalYAML,
 		"retention below coverage":    "history_retention: 2m\n" + minimalYAML,
-		"overflow coverage":           "history_retention: 9223372036854775807ns\n" + minimalYAML + "    anchor_tolerance: 9223372036854775807ns\n",
-		"second rule coverage":        "history_retention: 1d\n" + minimalYAML + strings.Replace(strings.Replace(strings.TrimPrefix(minimalYAML, "rules:\n"), "btc-short", "btc-long", 1), "window: 1m", "window: 7d", 1),
+		"overflow coverage":           "history_retention: 9223372036854775807ns\n" + minimalYAML + "        anchor_tolerance: 9223372036854775807ns\n",
+		"second rule coverage":        "history_retention: 1d\n" + minimalYAML + strings.Replace(strings.Replace(minimalCondition, "btc-short", "btc-long", 1), "window: 1m", "window: 7d", 1),
 	}
 	for name, content := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -209,7 +225,7 @@ func TestLoadAcceptsRuleBoundaries(t *testing.T) {
 	for _, window := range []string{"1m", "1h", "1d", "7d", "30d"} {
 		for _, direction := range []string{"up", "down", "both"} {
 			t.Run(window+"/"+direction, func(t *testing.T) {
-				content := strings.Replace(strings.Replace(minimalYAML, "window: 1m", "window: "+window, 1), "direction: both", "direction: "+direction, 1) + "    cooldown: 0s\n"
+				content := strings.Replace(strings.Replace(minimalYAML, "window: 1m", "window: "+window, 1), "direction: both", "direction: "+direction, 1) + "        cooldown: 0s\n"
 				if _, err := Load(configFile(t, content)); err != nil {
 					t.Fatalf("valid rule rejected: %v", err)
 				}
@@ -271,7 +287,7 @@ func TestLoadValidatesProviderURLs(t *testing.T) {
 		"https://user:password@example.com", "https://user@example.com", "https://example.com?token=secret", "https://example.com?", "https://example.com#part", "https://example.com#",
 		"https://example.com:bad", "https://example.com:0", "https://example.com:65536", "https://example.com:", "https://example.com/%zz", "https://[::1", "https:opaque", "https://[not-an-ip]", "https://::1",
 	}
-	for _, field := range []struct{ section, name string }{{"binance", "base_url"}, {"alpaca", "data_url"}, {"alpaca", "trading_url"}} {
+	for _, field := range []struct{ section, name string }{{"binance", "base_url"}, {"binance", "futures_url"}} {
 		for _, value := range invalid {
 			t.Run(field.section+"."+field.name+"/"+value, func(t *testing.T) {
 				content := field.section + ":\n  " + field.name + ": '" + value + "'\n" + minimalYAML
@@ -294,31 +310,27 @@ func TestLoadAcceptsSafeProviderURLs(t *testing.T) {
 }
 
 func TestLoadValidatesEnvironmentNames(t *testing.T) {
-	for _, field := range []struct{ section, name string }{{"alpaca", "key_env"}, {"alpaca", "secret_env"}, {"webhook", "url_env"}, {"webhook", "headers_env"}} {
-		for _, value := range []string{"", "9KEY", "API-KEY", " API_KEY", "API KEY", "${API_KEY}", "https://example.com", "KEY=value", "密钥"} {
-			t.Run(field.section+"."+field.name+"/"+value, func(t *testing.T) {
-				content := field.section + ":\n  " + field.name + ": '" + value + "'\n" + minimalYAML
-				if _, err := Load(configFile(t, content)); err == nil {
-					t.Fatal("Load accepted invalid environment variable name")
-				}
-			})
+	for _, field := range []string{"MARKET_WEBHOOK_URL", "MARKET_WEBHOOK_HEADERS"} {
+		for _, value := range []string{"", "9KEY", "API-KEY", " API_KEY", "API KEY", "https://example.com", "KEY=value", "密钥"} {
+			content := strings.Replace(minimalYAML, field, "'"+value+"'", 1)
+			if _, err := Load(configFile(t, content)); err == nil {
+				t.Fatal("Load accepted invalid environment variable name")
+			}
 		}
 	}
 }
 
 func TestLoadDoesNotResolveSecrets(t *testing.T) {
-	t.Setenv("ALPACA_API_KEY", "actual-key-that-must-not-be-copied")
-	t.Setenv("ALPACA_API_SECRET", "actual-secret-that-must-not-be-copied")
 	t.Setenv("MARKET_WEBHOOK_URL", "http://invalid-live-target.test?secret=not-configs-job")
 	t.Setenv("MARKET_WEBHOOK_HEADERS", "not-json")
 	got, err := Load(configFile(t, minimalYAML))
 	if err != nil {
 		t.Fatalf("env values must not affect parsing: %v", err)
 	}
-	if got.Alpaca.KeyEnv != "ALPACA_API_KEY" || got.Alpaca.SecretEnv != "ALPACA_API_SECRET" || got.Webhook.URLEnv != "MARKET_WEBHOOK_URL" || got.Webhook.HeadersEnv != "MARKET_WEBHOOK_HEADERS" {
+	if got.Endpoints[0].URLEnv != "MARKET_WEBHOOK_URL" || got.Endpoints[0].HeadersEnv != "MARKET_WEBHOOK_HEADERS" {
 		t.Fatal("Load resolved a secret instead of retaining its environment name")
 	}
-	if _, err := Load(configFile(t, "alpaca:\n  key_env: _test_key1\n"+minimalYAML)); err != nil {
+	if _, err := Load(configFile(t, strings.Replace(minimalYAML, "MARKET_WEBHOOK_URL", "_test_key1", 1))); err != nil {
 		t.Fatalf("valid unset environment name rejected: %v", err)
 	}
 }
@@ -344,16 +356,6 @@ func TestLoadURLValidationErrorsDoNotExposeSecrets(t *testing.T) {
 	}
 }
 
-func TestLoadRejectsInvalidAlpacaFeed(t *testing.T) {
-	for _, feed := range []string{"", "bogus", "IEX", "sip?secret=value"} {
-		t.Run(feed, func(t *testing.T) {
-			if _, err := Load(configFile(t, "alpaca:\n  feed: '"+feed+"'\n"+minimalYAML)); err == nil {
-				t.Fatal("Load accepted invalid Alpaca feed")
-			}
-		})
-	}
-}
-
 func TestLoadDefaults(t *testing.T) {
 	got, err := Load(configFile(t, minimalYAML))
 	if err != nil {
@@ -365,17 +367,37 @@ func TestLoadDefaults(t *testing.T) {
 	if !got.DryRun || got.Database != "./data/market-watch.db" {
 		t.Fatalf("unexpected safety/storage defaults: %+v", got)
 	}
-	if got.Binance.BaseURL != "https://api.binance.com" || got.Alpaca.DataURL != "https://data.alpaca.markets" || got.Alpaca.TradingURL != "https://paper-api.alpaca.markets" {
+	if got.Binance.BaseURL != "https://api.binance.com" || got.EquitySource != "binance_stocks" {
 		t.Fatalf("unexpected provider defaults: %+v", got)
 	}
-	if got.Alpaca.KeyEnv != "ALPACA_API_KEY" || got.Alpaca.SecretEnv != "ALPACA_API_SECRET" || got.Alpaca.Feed != "iex" {
-		t.Fatalf("unexpected Alpaca defaults: %+v", got.Alpaca)
-	}
-	if got.Webhook.URLEnv != "MARKET_WEBHOOK_URL" || got.Webhook.HeadersEnv != "MARKET_WEBHOOK_HEADERS" || got.Webhook.Timeout != 10*time.Second || got.Webhook.TTL != 5*time.Minute || got.Webhook.MaxAttempts != 1 || got.Webhook.RetryInterval != 30*time.Second || got.Webhook.AllowHTTP || got.Webhook.RetryUnsafe {
+	if got.Endpoints[0].URLEnv != "MARKET_WEBHOOK_URL" || got.Endpoints[0].HeadersEnv != "MARKET_WEBHOOK_HEADERS" || got.Webhook.Timeout != 10*time.Second || got.Webhook.TTL != 5*time.Minute || got.Webhook.MaxAttempts != 1 || got.Webhook.RetryInterval != 30*time.Second || got.Webhook.AllowHTTP || got.Webhook.RetryUnsafe {
 		t.Fatalf("unexpected webhook defaults: %+v", got.Webhook)
 	}
-	wantRules := []model.Rule{{ID: "btc-short", Market: "binance", Symbol: "BTCUSDT", Window: time.Minute, Threshold: 5, Direction: "both", Cooldown: time.Hour, ResetRatio: 0.8, AnchorTolerance: 2 * time.Minute, MaxPriceAge: 2 * time.Minute}}
+	wantRules := []model.Rule{{ID: "g-64c76e6ff3f3bc6037319401edce611e712f0f5b93e0cf30da53b4a56aa68339", WebhookID: "main", Market: "binance", Symbol: "BTCUSDT", Window: time.Minute, Threshold: 5, Direction: "both", Cooldown: time.Hour, ResetRatio: 0.8, AnchorTolerance: 2 * time.Minute, MaxPriceAge: 2 * time.Minute}}
 	if !reflect.DeepEqual(got.Rules, wantRules) {
 		t.Fatalf("rules = %+v, want %+v", got.Rules, wantRules)
+	}
+}
+
+func TestLegacySnapshotNamesAndRuleKeys(t *testing.T) {
+	// These quoted labels were strings in the original v3 snapshots.
+	for _, name := range []string{"yes", "false", "0123", "1e2", "2026-12-23", "通知: 默认", "a & b"} {
+		input := strings.Replace(minimalYAML, "name: Main", fmt.Sprintf("name: %q", name), 1)
+		cfg, err := Parse([]byte(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc, err := Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Parse(doc)
+		if err != nil || len(got.Endpoints) != 1 || got.Endpoints[0].Name != name || len(got.Rules) != 1 {
+			t.Fatalf("lost legacy name %q or rule", name)
+		}
+		want := fmt.Sprintf("g-%x", sha256.Sum256([]byte("binance\x00BTCUSDT\x00btc-short")))
+		if got.Rules[0].ID != want {
+			t.Fatal("saved rule would lose cooldown identity")
+		}
 	}
 }

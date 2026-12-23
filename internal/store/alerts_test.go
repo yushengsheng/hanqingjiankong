@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -64,70 +63,11 @@ func TestEvaluateSnapshotsWebhookAndRestoresOutboxTarget(t *testing.T) {
 	}
 }
 
-func TestLegacyEventJSONOmitsWebhookTarget(t *testing.T) {
-	payload, err := json.Marshal(model.Event{ID: "legacy"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(payload), "webhook_id") {
-		t.Fatal("legacy payload changed")
-	}
-}
-
-func TestLegacyRuleStateHashEncodingPreservesExistingFields(t *testing.T) {
-	r := model.Rule{ID: "legacy"}
-	payload, err := json.Marshal(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(payload), "WebhookID") {
-		t.Fatal("empty webhook target changes legacy state hash")
-	}
+func TestDestinationParticipatesInRuleState(t *testing.T) {
+	r := model.Rule{ID: "btc", WebhookID: "desk-a"}
 	before := ruleKey(r)
-	r.WebhookID = "desk"
+	r.WebhookID = "desk-b"
 	if before == ruleKey(r) {
 		t.Fatal("target does not participate in state hash")
-	}
-}
-
-func TestRecordEventPersistsEventsWithoutOutboxWebhook(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "extreme.db")
-	s, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-
-	ctx := context.Background()
-	now := time.Now().UTC()
-	e := model.Event{
-		ID:        "extreme-event-1",
-		RuleID:    "extreme-binance-BTCUSDT-5m",
-		Market:    "binance",
-		Symbol:    "BTCUSDT",
-		Feed:      "spot",
-		Direction: "up",
-		Window:    "5m0s",
-		Threshold: 10,
-		Change:    12.5,
-		Price:     65000,
-		CreatedAt: now,
-		ExpiresAt: now.Add(5 * time.Minute),
-	}
-
-	if err := s.RecordEvent(ctx, e, false); err != nil {
-		t.Fatalf("RecordEvent failed: %v", err)
-	}
-
-	// Verify it landed in events
-	recent, err := s.RecentEvents(ctx, 10)
-	if err != nil || len(recent) != 1 || recent[0].ID != "extreme-event-1" {
-		t.Fatalf("RecentEvents expected 1 event, got %+v (err: %v)", recent, err)
-	}
-
-	// Verify it did NOT land in outbox (no webhook should be sent)
-	jobs, err := s.Due(ctx, now.Add(time.Minute), 10)
-	if err != nil || len(jobs) != 0 {
-		t.Fatalf("outbox must remain empty for extreme events to prevent webhook, got %+v (err: %v)", jobs, err)
 	}
 }

@@ -1,6 +1,8 @@
 """Stdlib-only checks for the fixed-list, byte-preserving frontend build."""
+import gzip
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -26,8 +28,15 @@ class FrontendBuildTests(unittest.TestCase):
         shutil.copy2(ROOT / "scripts/build_frontend.py", root / "scripts/build_frontend.py")
         target = root / "internal/webpanel/assets"
         target.mkdir(parents=True)
-        shutil.copy2(ROOT / "internal/webpanel/assets/app.js", target / "app.js")
+        for name in ("app.js", "app.css", "index.html"):
+            for suffix in ("", ".gz"):
+                shutil.copy2(ROOT / "internal/webpanel/assets" / (name + suffix), target / (name + suffix))
         return root, target / "app.js"
+
+    def test_manifest_lists_each_frontend_fragment_once(self):
+        sources = runpy.run_path(str(ROOT / "scripts/build_frontend.py"))["SOURCES"]
+        fragments = (path.relative_to(ROOT).as_posix() for path in (ROOT / "frontend").glob("*.js"))
+        self.assertCountEqual(sources, fragments)
 
     def test_checked_in_bundle_matches_sources(self):
         result = self.run_build(ROOT, "--check")
@@ -59,15 +68,15 @@ class FrontendBuildTests(unittest.TestCase):
         self.assertIn(b"// source-only edit\r\n", bundle.read_bytes())
         self.assertEqual(self.run_build(root, "--check").returncode, 0)
 
-    def test_equation_fragment_is_a_required_fixed_input(self):
+    def test_status_fragment_is_a_required_fixed_input(self):
         root, bundle = self.copy_tree()
-        source = root / "frontend/05-equation-events.js"
+        source = root / "frontend/02-status.js"
         original = bundle.read_bytes()
-        source.write_bytes(source.read_bytes() + b"\n// equation-source-change\r\n")
+        source.write_bytes(source.read_bytes() + b"\n// status-source-change\r\n")
         self.assertEqual(self.run_build(root, "--check").returncode, 1)
         self.assertEqual(bundle.read_bytes(), original)
         self.assertEqual(self.run_build(root).returncode, 0)
-        self.assertIn(b"// equation-source-change\r\n", bundle.read_bytes())
+        self.assertIn(b"// status-source-change\r\n", bundle.read_bytes())
         source.unlink()
         self.assertEqual(self.run_build(root, "--check").returncode, 1)
 
@@ -86,6 +95,27 @@ class FrontendBuildTests(unittest.TestCase):
         self.assertFalse(bundle.exists())
         self.assertEqual(self.run_build(root).returncode, 0)
         self.assertEqual(self.run_build(root, "--check").returncode, 0)
+
+    def test_embedded_assets_match_sources_and_check_is_read_only(self):
+        root, bundle = self.copy_tree()
+        for name in ("index.html", "app.css", "app.js"):
+            with self.subTest(name=name):
+                source = bundle.with_name(name)
+                packed = bundle.with_name(name + ".gz")
+                alternate = gzip.compress(source.read_bytes(), compresslevel=8, mtime=1)
+                packed.write_bytes(alternate)
+                self.assertEqual(self.run_build(root).returncode, 0)
+                self.assertEqual(packed.read_bytes(), alternate)
+                packed.unlink()
+                self.assertEqual(self.run_build(root, "--check").returncode, 1)
+                self.assertFalse(packed.exists())
+                for invalid in (b"broken", gzip.compress(source.read_bytes() + b"extra")):
+                    packed.write_bytes(invalid)
+                    self.assertEqual(self.run_build(root, "--check").returncode, 1)
+                    self.assertEqual(packed.read_bytes(), invalid)
+                self.assertEqual(self.run_build(root).returncode, 0)
+                self.assertEqual(gzip.decompress(packed.read_bytes()), source.read_bytes())
+                self.assertEqual(self.run_build(root, "--check").returncode, 0)
 
     def test_manifest_ignores_unlisted_files_and_is_cwd_independent(self):
         root, bundle = self.copy_tree()

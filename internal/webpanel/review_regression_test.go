@@ -2,7 +2,6 @@ package webpanel
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -155,127 +154,26 @@ func TestManagedSerializedSizeBoundIsSharedWithLoader(t *testing.T) {
 	}
 }
 
-func TestSecretLengthLimitsOnSaveAndLoad(t *testing.T) {
-	p, _ := setupPanel(t)
-	p.secrets[p.cfg.Alpaca.KeyEnv] = "paired-key"
-	p.secrets[p.cfg.Alpaca.SecretEnv] = "paired-secret"
-	cookie, csrf := login(t, p)
-	for _, tc := range []struct {
-		name  string
-		key   string
-		limit int
-		value func(int) string
-		set   func(*Settings, string)
-	}{
-		{"webhook URL", p.cfg.Webhook.URLEnv, 8192, func(n int) string {
-			return "https://example.invalid/" + strings.Repeat("x", n-len("https://example.invalid/"))
-		}, func(d *Settings, v string) { d.WebhookURL = v }},
-		{"Alpaca key", p.cfg.Alpaca.KeyEnv, 4096, func(n int) string { return strings.Repeat("k", n) }, func(d *Settings, v string) { d.AlpacaKey = v }},
-		{"Alpaca secret", p.cfg.Alpaca.SecretEnv, 4096, func(n int) string { return strings.Repeat("s", n) }, func(d *Settings, v string) { d.AlpacaSecret = v }},
-		{"webhook headers", p.cfg.Webhook.HeadersEnv, 16 << 10, func(n int) string {
-			return string(mustJSON(map[string]string{"Authorization": strings.Repeat("h", n-len(`{"Authorization":""}`))}))
-		}, func(d *Settings, v string) {
-			if err := json.Unmarshal([]byte(v), &d.WebhookHeaders); err != nil {
-				t.Fatal(err)
-			}
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			for _, extra := range []int{0, 1} {
-				value := tc.value(tc.limit + extra)
-				if len(value) != tc.limit+extra {
-					t.Fatal("incorrect boundary fixture")
-				}
-				doc := p.publicSettings()
-				oldRevision := doc.Revision
-				tc.set(&doc, value)
-				before, readErr := os.ReadFile(p.opt.StatePath)
-				if readErr != nil && !os.IsNotExist(readErr) {
-					t.Fatal(readErr)
-				}
-				applyCalls := 0
-				p.opt.Apply = func(_ config.Config, _ map[string]string, commit func() error) error { applyCalls++; return commit() }
-				w := request(p, "POST", "/api/settings", string(mustJSON(doc)), cookie, csrf)
-				want := 200
-				if extra > 0 {
-					want = 400
-				}
-				if w.Code != want {
-					t.Errorf("save %d-byte value: status %d, want %d", len(value), w.Code, want)
-				}
-				if strings.Contains(w.Body.String(), strings.Repeat(value[len(value)/2:len(value)/2+1], 100)) {
-					t.Error("response echoed secret")
-				}
-				if extra > 0 {
-					after, err := os.ReadFile(p.opt.StatePath)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if applyCalls != 0 || p.revision != oldRevision || !bytes.Equal(before, after) {
-						t.Error("oversized secret changed runtime, disk, or revision")
-					}
-				}
-				path := filepath.Join(t.TempDir(), "managed.json")
-				state := savedState{Version: 1, Config: string(mustMarshalConfig(t, p.cfg)), Secrets: map[string]string{tc.key: value}}
-				if err := os.WriteFile(path, mustJSON(state), 0600); err != nil {
-					t.Fatal(err)
-				}
-				_, _, err := LoadManaged(path, p.cfg)
-				if extra == 0 && err != nil {
-					t.Errorf("valid boundary cannot load: %v", err)
-				}
-				if extra > 0 && err == nil {
-					t.Error("loader accepted oversized secret")
-				}
-			}
-		})
-	}
-}
-
-func TestOversizedEscapedWebhookURLCannotBreakRestart(t *testing.T) {
-	p, _ := setupPanel(t)
-	cookie, csrf := login(t, p)
-	doc := p.publicSettings()
-	if w := request(p, "POST", "/api/settings", string(mustJSON(doc)), cookie, csrf); w.Code != 200 {
-		t.Fatalf("baseline save: status %d", w.Code)
-	}
-	before, err := os.ReadFile(p.opt.StatePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	doc = p.publicSettings()
-	oldRevision := doc.Revision
-	doc.WebhookURL = "https://example.invalid/" + strings.Repeat("<", 50000)
-	var body bytes.Buffer
-	encoder := json.NewEncoder(&body)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(doc); err != nil {
-		t.Fatal(err)
-	}
-	if body.Len() >= 128<<10 {
-		t.Fatal("repro must fit inside HTTP request limit")
-	}
-	applyCalls := 0
-	p.opt.Apply = func(_ config.Config, _ map[string]string, commit func() error) error {
-		applyCalls++
-		return commit()
-	}
-	w := request(p, "POST", "/api/settings", body.String(), cookie, csrf)
-	if w.Code != 400 {
-		t.Errorf("escaped URL that expands past loader limit accepted: status %d", w.Code)
-	}
-	if applyCalls != 0 {
-		t.Errorf("invalid snapshot reached runtime Apply %d times", applyCalls)
-	}
-	after, err := os.ReadFile(p.opt.StatePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(before, after) || p.revision != oldRevision || len(p.secrets) != 0 {
-		t.Error("rejected save changed disk, revision, or secrets")
-	}
-	if _, _, err := LoadManaged(p.opt.StatePath, p.cfg); err != nil {
-		t.Errorf("saved state no longer restarts: %v", err)
+func TestEndpointLimitsOnSaveAndLoad(t *testing.T) {
+	p := savedDeskFixture(t)
+	e := p.cfg.Endpoints[0]
+	for k, limit := range map[string]int{e.URLEnv: maxWebhookURLBytes, e.HeadersEnv: maxWebhookHeaderBytes} {
+		values := cloneSecrets(p.secrets)
+		values[k] = strings.Repeat("x", limit)
+		if validateSecretLengths(p.cfg, values) != nil {
+			t.Fatal("rejected allowed length")
+		}
+		values[k] += "x"
+		if validateSecretLengths(p.cfg, values) == nil {
+			t.Fatal("accepted oversized value")
+		}
+		body := mustJSON(savedState{Version: 1, Config: string(mustMarshalConfig(t, p.cfg)), Secrets: values})
+		if err := atomicWrite(p.opt.StatePath, body); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := LoadManaged(p.opt.StatePath, p.cfg); err == nil {
+			t.Fatal("oversized saved value accepted")
+		}
 	}
 }
 

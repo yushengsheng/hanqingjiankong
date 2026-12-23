@@ -2,6 +2,7 @@ package webpanel
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -18,23 +19,6 @@ var durationUnits = map[string]string{
 	"分钟": "m", "分": "m", "m": "m", "min": "m", "mins": "m", "minute": "m", "minutes": "m",
 	"小时": "h", "时": "h", "h": "h", "hr": "h", "hrs": "h", "hour": "h", "hours": "h",
 	"天": "d", "d": "d", "day": "d", "days": "d",
-}
-
-// normalizeSettingsInput is only for typed panel API input. The resulting YAML
-// must still pass config.Parse; file import and persisted-state parsing stay strict.
-func normalizeSettingsInput(d *Settings) {
-	d.Markets.Binance.Symbols = normalizeSymbols(d.Markets.Binance.Symbols, true)
-	d.Markets.Alpaca.Symbols = normalizeMarketSymbols(d.Markets.Alpaca.Symbols, "alpaca", d.EquitySource)
-	d.PollInterval = normalizeDurationInput(d.PollInterval)
-	for _, group := range []*MarketForm{&d.Markets.Binance, &d.Markets.Alpaca} {
-		for i := range group.Strategies {
-			s := &group.Strategies[i]
-			s.Window = normalizeDurationInput(s.Window)
-			s.Cooldown = normalizeDurationInput(s.Cooldown)
-			s.AnchorTolerance = normalizeDurationInput(s.AnchorTolerance)
-			s.MaxPriceAge = normalizeDurationInput(s.MaxPriceAge)
-		}
-	}
 }
 
 func normalizeDurationInput(value string) string {
@@ -68,56 +52,45 @@ func narrowASCII(r rune) rune {
 	return r
 }
 
-// Only typed API inputs use these aliases; persisted YAML is never migrated.
-func normalizeMarketSymbols(symbols []string, market, equitySource string) []string {
-	canonical := normalizeSymbols(symbols, market == "binance")
-	if market == "alpaca" && equitySource == "binance_stocks" {
-		// Only the explicit slash form is an alias. A ticker ending in USDT
-		// is not evidence that it is a contract code; persisted keys stay intact.
-		for i, symbol := range canonical {
-			if strings.HasSuffix(symbol, "/USDT") {
-				canonical[i] = strings.TrimSuffix(symbol, "/USDT")
-			}
+// An existing key identifies one instrument, even when it looks like an
+// alias for another. Apply aliases only to new input in the selected market.
+func (p *Panel) inputSymbol(value, market string) string {
+	code := strings.Map(func(r rune) rune {
+		r = narrowASCII(r)
+		if unicode.IsSpace(r) {
+			return -1
 		}
-		return normalizeSymbols(canonical, false)
-	}
-	if market != "alpaca" || equitySource != "binance_futures" {
-		return canonical
-	}
-	result := make([]string, 0, len(canonical))
-	seen := map[string]bool{}
-	for _, symbol := range canonical {
-		if strings.HasSuffix(symbol, "USDT") && len(symbol) > len("USDT") {
-			symbol = strings.TrimSuffix(symbol, "USDT")
-			symbol = strings.TrimSuffix(strings.TrimSuffix(symbol, "/"), "-")
+		if r >= 'a' && r <= 'z' {
+			return r - 'a' + 'A'
 		}
-		if !seen[symbol] {
-			seen[symbol] = true
-			result = append(result, symbol)
+		return r
+	}, value)
+	if market == "binance" {
+		if !strings.ContainsAny(code, "/_-") || slices.Contains(p.cfg.Markets.Binance.Symbols, code) {
+			return code
 		}
+		return cryptoSeparators.Replace(code)
 	}
-	return result
+	if p.cfg.EquitySource == "binance_stocks" {
+		return strings.TrimSuffix(code, "/USDT")
+	}
+	if len(code) > len("USDT") && strings.HasSuffix(code, "USDT") && !slices.Contains(p.cfg.Markets.Alpaca.Symbols, code) {
+		base := strings.TrimSuffix(code, "USDT")
+		return strings.TrimSuffix(strings.TrimSuffix(base, "/"), "-")
+	}
+	return code
 }
 
-func normalizeSymbols(symbols []string, crypto bool) []string {
+var cryptoSeparators = strings.NewReplacer("/", "", "_", "", "-", "")
+
+func (p *Panel) inputSymbols(symbols []string, market string) []string {
 	result := make([]string, 0, len(symbols))
 	seen := make(map[string]bool, len(symbols))
 	for _, symbol := range symbols {
-		runes := make([]rune, 0, len(symbol))
-		for _, r := range symbol {
-			r = narrowASCII(r)
-			if unicode.IsSpace(r) || crypto && (r == '/' || r == '_' || r == '-') {
-				continue
-			}
-			if r >= 'a' && r <= 'z' {
-				r -= 'a' - 'A'
-			}
-			runes = append(runes, r)
-		}
-		canonical := string(runes)
-		if !seen[canonical] {
-			seen[canonical] = true
-			result = append(result, canonical)
+		code := p.inputSymbol(symbol, market)
+		if !seen[code] {
+			seen[code] = true
+			result = append(result, code)
 		}
 	}
 	return result

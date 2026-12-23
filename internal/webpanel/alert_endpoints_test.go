@@ -30,10 +30,8 @@ func setupSymbolPanel(t *testing.T) *Panel {
 	cfg, err := config.Parse([]byte(`markets:
   binance:
     symbols: [BTCUSDT, ETHUSDT]
-    strategies: []
   alpaca:
     symbols: [AAPL]
-    strategies: []
 alerts: []
 endpoints: []
 `))
@@ -119,8 +117,6 @@ func TestNamedWebhookStrictInputsAndFailedSavesAreAtomic(t *testing.T) {
 func savedDeskFixture(t *testing.T) *Panel {
 	t.Helper()
 	p := setupSymbolPanel(t)
-	p.secrets[p.cfg.Alpaca.KeyEnv] = " KEY exact "
-	p.secrets[p.cfg.Alpaca.SecretEnv] = " SeCrEt exact "
 	w := directAlertAPI(p, p.saveWebhooks, string(mustJSON(map[string]any{"revision": p.revision, "webhooks": []any{map[string]any{"id": "desk", "name": "Desk", "url": "https://example.invalid/CaseSensitive?key=AbC", "headers": map[string]string{"Authorization": "Bearer Exact Case"}}}})))
 	if w.Code != 200 {
 		t.Fatal(w.Body.String())
@@ -171,9 +167,7 @@ func TestNamedWebhookRenamePreservesSecretsAndReferencedDeletionFails(t *testing
 	if _, ok := p.secrets[e.HeadersEnv]; ok {
 		t.Fatal("deleted target headers retained")
 	}
-	if p.secrets[p.cfg.Alpaca.KeyEnv] != " KEY exact " {
-		t.Fatal("Alpaca credential changed")
-	}
+
 }
 func TestAlertAPIFailedApplyPreservesDiskRevisionAndMemory(t *testing.T) {
 	p := savedDeskFixture(t)
@@ -216,7 +210,7 @@ func TestSymbolAlertRejectsInvalidInputsAndMissingTargets(t *testing.T) {
 		`{"revision":"` + rev + `","market":"binance","symbol":"BTCUSDT"}`,
 	} {
 		w := directAlertAPI(p, p.saveSymbolAlerts, body)
-		if w.Code != 400 || p.revision != rev || len(*p.cfg.Alerts) != 0 {
+		if w.Code != 400 || p.revision != rev || len(p.cfg.Alerts) != 0 {
 			t.Fatalf("invalid symbol save %d %s", w.Code, w.Body.String())
 		}
 	}
@@ -226,16 +220,6 @@ func TestSymbolAlertRejectsInvalidInputsAndMissingTargets(t *testing.T) {
 		t.Fatal("unconfigured target accepted")
 	}
 }
-func TestSymbolAlertMissingAlpacaCredentialsCanSaveDisabled(t *testing.T) {
-	p := savedDeskFixture(t)
-	p.secrets[p.cfg.Alpaca.KeyEnv] = ""
-	p.secrets[p.cfg.Alpaca.SecretEnv] = ""
-	w := directAlertAPI(p, p.saveSymbolAlerts, alertFixtureBody(p, "alpaca", "AAPL", "desk"))
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "credentials_required") {
-		t.Fatalf("missing credentials %d %s", w.Code, w.Body.String())
-	}
-}
-
 func TestNamedWebhookReplacementWithReusedDerivedKeysKeepsNewSecrets(t *testing.T) {
 	p := setupSymbolPanel(t)
 	for _, id := range []string{"desk-a", "deska"} {
@@ -252,8 +236,8 @@ func TestNamedWebhookReplacementWithReusedDerivedKeysKeepsNewSecrets(t *testing.
 
 func TestNamedWebhookRenameAllowsExistingUnconfiguredDestination(t *testing.T) {
 	p := setupSymbolPanel(t)
-	p.cfg.Endpoints = []config.Endpoint{{ID: "default", Name: "原有通知", URLEnv: p.cfg.Webhook.URLEnv, HeadersEnv: p.cfg.Webhook.HeadersEnv}}
-	p.secrets[p.cfg.Webhook.URLEnv] = ""
+	p.cfg.Endpoints = []config.Endpoint{{ID: "default", Name: "原有通知", URLEnv: "TEST_PANEL_URL", HeadersEnv: "TEST_PANEL_HEADERS"}}
+	p.secrets[p.cfg.Endpoints[0].URLEnv] = ""
 	w := directAlertAPI(p, p.saveWebhooks, string(mustJSON(map[string]any{"revision": p.revision, "webhooks": []any{map[string]any{"id": "default", "name": "稍后配置"}}})))
 	if w.Code != 200 {
 		t.Fatalf("rename unconfigured=%d %s", w.Code, w.Body.String())

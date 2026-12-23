@@ -1,8 +1,12 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"math"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"marketwatch/internal/model"
@@ -22,16 +26,23 @@ type AlertTemplate struct {
 	Strategies []AlertStrategy
 }
 
-type yamlAlertTemplate struct {
-	ID         string              `yaml:"id"`
-	Name       string              `yaml:"name"`
-	Strategies []yamlAlertStrategy `yaml:"strategies"`
+// Strategy contains the condition parameters shared by alerts and templates.
+type Strategy struct {
+	ID              string
+	Window          time.Duration
+	Threshold       float64
+	Direction       string
+	Cooldown        time.Duration
+	ResetRatio      float64
+	AnchorTolerance time.Duration
+	MaxPriceAge     time.Duration
 }
 
 // AlertStrategy selects one named destination for a condition.
 type AlertStrategy struct {
 	Strategy
 	WebhookID string
+	Paused    bool
 }
 
 // Endpoint holds secret environment names, never credential values.
@@ -42,89 +53,32 @@ type Endpoint struct {
 	HeadersEnv string `yaml:"headers_env"`
 }
 
-type yamlSymbolAlert struct {
-	Market     string              `yaml:"market"`
-	Symbol     string              `yaml:"symbol"`
-	Strategies []yamlAlertStrategy `yaml:"strategies"`
-}
-
-type yamlAlertStrategy struct {
-	ID              string    `yaml:"id"`
-	Window          duration  `yaml:"window"`
-	Threshold       float64   `yaml:"threshold_percent"`
-	Direction       string    `yaml:"direction"`
-	Cooldown        *duration `yaml:"cooldown"`
-	ResetRatio      *float64  `yaml:"reset_ratio"`
-	AnchorTolerance *duration `yaml:"anchor_tolerance"`
-	MaxPriceAge     *duration `yaml:"max_price_age"`
-	WebhookID       string    `yaml:"webhook_id"`
-}
-
-func alertsFromYAML(raw []yamlSymbolAlert) []SymbolAlert {
-	alerts := make([]SymbolAlert, 0, len(raw))
-	for _, a := range raw {
-		alert := SymbolAlert{Market: a.Market, Symbol: a.Symbol, Strategies: []AlertStrategy{}}
-		for _, s := range a.Strategies {
-			r := yamlRule{ID: s.ID, Window: s.Window, Threshold: s.Threshold, Direction: s.Direction, Cooldown: s.Cooldown, ResetRatio: s.ResetRatio, AnchorTolerance: s.AnchorTolerance, MaxPriceAge: s.MaxPriceAge}.rule()
-			alert.Strategies = append(alert.Strategies, AlertStrategy{Strategy: strategyFromRule(r), WebhookID: s.WebhookID})
-		}
-		alerts = append(alerts, alert)
-	}
-	return alerts
-}
-
-func alertsYAML(alerts []SymbolAlert) []yamlSymbolAlert {
-	raw := make([]yamlSymbolAlert, 0, len(alerts))
-	for _, a := range alerts {
-		alert := yamlSymbolAlert{Market: a.Market, Symbol: a.Symbol, Strategies: []yamlAlertStrategy{}}
-		for _, s := range a.Strategies {
-			cd, rr, at, ma := duration(s.Cooldown), s.ResetRatio, duration(s.AnchorTolerance), duration(s.MaxPriceAge)
-			alert.Strategies = append(alert.Strategies, yamlAlertStrategy{ID: s.ID, Window: duration(s.Window), Threshold: s.Threshold, Direction: s.Direction, Cooldown: &cd, ResetRatio: &rr, AnchorTolerance: &at, MaxPriceAge: &ma, WebhookID: s.WebhookID})
-		}
-		raw = append(raw, alert)
-	}
-	return raw
-}
-
-func templatesFromYAML(raw []yamlAlertTemplate) []AlertTemplate {
-	if len(raw) == 0 {
-		return nil
-	}
-	templates := make([]AlertTemplate, 0, len(raw))
-	for _, t := range raw {
-		tpl := AlertTemplate{ID: t.ID, Name: t.Name, Strategies: []AlertStrategy{}}
-		for _, s := range t.Strategies {
-			r := yamlRule{ID: s.ID, Window: s.Window, Threshold: s.Threshold, Direction: s.Direction, Cooldown: s.Cooldown, ResetRatio: s.ResetRatio, AnchorTolerance: s.AnchorTolerance, MaxPriceAge: s.MaxPriceAge}.rule()
-			tpl.Strategies = append(tpl.Strategies, AlertStrategy{Strategy: strategyFromRule(r), WebhookID: s.WebhookID})
-		}
-		templates = append(templates, tpl)
-	}
-	return templates
-}
-
-func templatesYAML(templates []AlertTemplate) []yamlAlertTemplate {
-	if len(templates) == 0 {
-		return nil
-	}
-	raw := make([]yamlAlertTemplate, 0, len(templates))
-	for _, t := range templates {
-		tpl := yamlAlertTemplate{ID: t.ID, Name: t.Name, Strategies: []yamlAlertStrategy{}}
-		for _, s := range t.Strategies {
-			cd, rr, at, ma := duration(s.Cooldown), s.ResetRatio, duration(s.AnchorTolerance), duration(s.MaxPriceAge)
-			tpl.Strategies = append(tpl.Strategies, yamlAlertStrategy{ID: s.ID, Window: duration(s.Window), Threshold: s.Threshold, Direction: s.Direction, Cooldown: &cd, ResetRatio: &rr, AnchorTolerance: &at, MaxPriceAge: &ma, WebhookID: s.WebhookID})
-		}
-		raw = append(raw, tpl)
-	}
-	return raw
-}
-
 func expandAlerts(alerts []SymbolAlert) []model.Rule {
-	var rules []model.Rule
+	count := 0
+	for _, a := range alerts {
+		for i := range a.Strategies {
+			if !a.Strategies[i].Paused {
+				count++
+			}
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	rules := make([]model.Rule, 0, count)
 	for _, a := range alerts {
 		for _, s := range a.Strategies {
-			r := s.Strategy.rule(a.Market, a.Symbol)
-			r.WebhookID = s.WebhookID
-			rules = append(rules, r)
+			if s.Paused {
+				continue
+			}
+			// Keep the persisted identity stable across edits and target changes.
+			hash := sha256.Sum256([]byte(a.Market + "\x00" + a.Symbol + "\x00" + s.ID))
+			id := "g-" + hex.EncodeToString(hash[:])
+			rules = append(rules, model.Rule{
+				ID: id, Market: a.Market, Symbol: a.Symbol, Window: s.Window,
+				Threshold: s.Threshold, Direction: s.Direction, Cooldown: s.Cooldown, ResetRatio: s.ResetRatio,
+				AnchorTolerance: s.AnchorTolerance, MaxPriceAge: s.MaxPriceAge, WebhookID: s.WebhookID,
+			})
 		}
 	}
 	return rules
@@ -135,185 +89,132 @@ func WithAlerts(base Config, alerts []SymbolAlert, endpoints []Endpoint) (Config
 	if base.Markets == nil {
 		return Config{}, fmt.Errorf("alerts require markets observation lists")
 	}
-	owned := make([]SymbolAlert, 0, len(alerts))
-	for _, a := range alerts {
-		a.Strategies = append([]AlertStrategy{}, a.Strategies...)
-		owned = append(owned, a)
-	}
-	base.Alerts = &owned
-	base.Endpoints = append([]Endpoint(nil), endpoints...)
-	base.Templates = append([]AlertTemplate(nil), base.Templates...)
-	if base.Extreme != nil {
-		ext := *base.Extreme
-		base.Extreme = &ext
-	}
+	base.Alerts = alerts
+	base.Endpoints = endpoints
 	return WithMarkets(base, *base.Markets)
 }
 
-// UpgradeToSymbolAlerts explicitly discards legacy shared conditions.
-func UpgradeToSymbolAlerts(base Config) (Config, error) {
-	base = WithProviderDefaults(base)
-	if base.Alerts != nil {
-		return WithAlerts(base, *base.Alerts, base.Endpoints)
+// All condition lists use the same validation. Templates may omit the
+// destination for later selection, but only a live instrument can be paused.
+func validateConditions(prefix string, list []AlertStrategy, endpoints map[string]bool, retention time.Duration, template bool) error {
+	if len(list) > MaxConditionsPerSet {
+		return fmt.Errorf("%s.strategies must contain at most %d conditions", prefix, MaxConditionsPerSet)
 	}
-	if err := base.validateRuntime(); err != nil {
-		return Config{}, err
-	}
-	markets := MarketsConfig{}
-	if base.Markets != nil {
-		markets.Binance.Symbols = append([]string{}, base.Markets.Binance.Symbols...)
-		markets.Alpaca.Symbols = append([]string{}, base.Markets.Alpaca.Symbols...)
-	} else {
-		if err := base.validateRules(); err != nil {
-			return Config{}, err
+	seen := make(map[string]bool, len(list))
+	for j, s := range list {
+		if template && s.Paused {
+			return fmt.Errorf("%s.strategies[%d] cannot be paused", prefix, j)
 		}
-		seen := map[string]bool{}
-		for _, r := range base.Rules {
-			key := r.Market + "/" + r.Symbol
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			g := &markets.Binance
-			if r.Market == "alpaca" {
-				g = &markets.Alpaca
-			}
-			g.Symbols = append(g.Symbols, r.Symbol)
+		if seen[s.ID] {
+			return fmt.Errorf("%s.strategies[%d].id must be unique", prefix, j)
 		}
-	}
-	base.Markets = &markets
-	endpoints := base.Endpoints
-	if len(endpoints) == 0 {
-		endpoints = []Endpoint{{ID: "default", Name: "原有通知", URLEnv: base.Webhook.URLEnv, HeadersEnv: base.Webhook.HeadersEnv}}
-	}
-	return WithAlerts(base, []SymbolAlert{}, endpoints)
-}
-
-func validateSymbolAlerts(base Config, alerts []SymbolAlert, endpoints []Endpoint) error {
-	if base.Markets == nil {
-		return fmt.Errorf("alerts require markets observation lists")
-	}
-	if len(base.Markets.Binance.Strategies) != 0 || len(base.Markets.Alpaca.Strategies) != 0 {
-		return fmt.Errorf("alerts must not coexist with market strategies")
-	}
-	if err := validateEndpoints(base, endpoints); err != nil {
-		return err
-	}
-	ids := map[string]bool{}
-	for _, e := range endpoints {
-		ids[e.ID] = true
-	}
-	observed := map[string]bool{}
-	for _, s := range base.Markets.Binance.Symbols {
-		observed["binance/"+s] = true
-	}
-	for _, s := range base.Markets.Alpaca.Symbols {
-		observed["alpaca/"+s] = true
-	}
-	seen := map[string]bool{}
-	total := 0
-	for i, a := range alerts {
-		key := a.Market + "/" + a.Symbol
-		if !observed[key] || seen[key] {
-			return fmt.Errorf("alerts[%d] must identify a unique observed market/symbol", i)
+		seen[s.ID] = true
+		if (!template || s.WebhookID != "") && !endpoints[s.WebhookID] {
+			return fmt.Errorf("%s.strategies[%d].webhook_id must reference an endpoint", prefix, j)
 		}
-		seen[key] = true
-		if len(a.Strategies) > 10 {
-			return fmt.Errorf("alerts[%d].strategies must contain at most 10 conditions", i)
+		if err := s.validate(fmt.Sprintf("%s.strategies[%d]", prefix, j), retention); err != nil {
+			return err
 		}
-		strategyIDs := map[string]bool{}
-		for j, s := range a.Strategies {
-			if strategyIDs[s.ID] {
-				return fmt.Errorf("alerts[%d].strategies[%d].id must be unique within the instrument", i, j)
-			}
-			strategyIDs[s.ID] = true
-			if !ids[s.WebhookID] {
-				return fmt.Errorf("alerts[%d].strategies[%d].webhook_id must reference an endpoint", i, j)
-			}
-			r := s.Strategy.rule(a.Market, a.Symbol)
-			r.ID = s.ID
-			r.WebhookID = s.WebhookID
-			check := base
-			check.Rules = []model.Rule{r}
-			if err := check.validateRules(); err != nil {
-				return fmt.Errorf("alerts[%d].strategies[%d]: %w", i, j, err)
-			}
-		}
-		total += len(a.Strategies)
-	}
-	if total > 500 {
-		return fmt.Errorf("alerts must contain at most 500 conditions")
 	}
 	return nil
 }
 
-func validateEndpoints(base Config, endpoints []Endpoint) error {
-	if len(endpoints) > 20 {
-		return fmt.Errorf("endpoints must contain at most 20 destinations")
+func (c Config) validateAlerts(observed map[string]bool, endpoints map[string]bool) error {
+	total := 0
+	for i, a := range c.Alerts {
+		key := a.Market + "/" + a.Symbol
+		if !observed[key] {
+			return fmt.Errorf("alerts[%d] must identify a unique observed market/symbol", i)
+		}
+		delete(observed, key)
+		if err := validateConditions(fmt.Sprintf("alerts[%d]", i), a.Strategies, endpoints, c.HistoryRetention, false); err != nil {
+			return err
+		}
+		total += len(a.Strategies)
+	}
+	if total > MaxAlertConditions {
+		return fmt.Errorf("alerts must contain at most %d conditions", MaxAlertConditions)
+	}
+	if len(c.Templates) > MaxTemplates {
+		return fmt.Errorf("templates must contain at most %d entries", MaxTemplates)
 	}
 	ids := map[string]bool{}
-	envs := map[string]bool{base.Alpaca.KeyEnv: true, base.Alpaca.SecretEnv: true}
-	for i, e := range endpoints {
-		if !idPattern.MatchString(e.ID) || ids[e.ID] {
-			return fmt.Errorf("endpoints[%d].id must be valid and unique", i)
+	for i, t := range c.Templates {
+		if !ValidID(t.ID) || ids[t.ID] {
+			return fmt.Errorf("templates[%d].id must be valid and unique", i)
+		}
+		ids[t.ID] = true
+		if !ValidName(t.Name) {
+			return fmt.Errorf("templates[%d].name must contain 1..%d characters", i, MaxDisplayName)
+		}
+		if err := validateConditions(fmt.Sprintf("templates[%d]", i), t.Strategies, endpoints, c.HistoryRetention, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidName checks the display name shared by Webhooks and templates.
+func ValidName(value string) bool {
+	n := utf8.RuneCountInString(strings.TrimSpace(value))
+	return n >= 1 && n <= MaxDisplayName && utf8.ValidString(value)
+}
+
+func (r Strategy) validate(prefix string, retention time.Duration) error {
+	if !ValidID(r.ID) {
+		return fmt.Errorf("%s.id must be 1..128 ASCII letters, digits, underscores or hyphens, starting with a letter or digit", prefix)
+	}
+	if r.Window < time.Minute || r.Window > 30*24*time.Hour {
+		return fmt.Errorf("%s.window must be between 1m and 30d", prefix)
+	}
+	if r.Threshold <= 0 || math.IsNaN(r.Threshold) || math.IsInf(r.Threshold, 0) {
+		return fmt.Errorf("%s.threshold_percent must be finite and positive", prefix)
+	}
+	if r.Direction != "up" && r.Direction != "down" && r.Direction != "both" {
+		return fmt.Errorf("%s.direction must be up, down or both", prefix)
+	}
+	if r.ResetRatio <= 0 || r.ResetRatio >= 1 || math.IsNaN(r.ResetRatio) {
+		return fmt.Errorf("%s.reset_ratio must be strictly between 0 and 1", prefix)
+	}
+	if r.Cooldown < 0 {
+		return fmt.Errorf("%s.cooldown must not be negative", prefix)
+	}
+	if r.AnchorTolerance <= 0 {
+		return fmt.Errorf("%s.anchor_tolerance must be positive", prefix)
+	}
+	if r.MaxPriceAge <= 0 {
+		return fmt.Errorf("%s.max_price_age must be positive", prefix)
+	}
+	// Subtract before comparing so an untrusted tolerance cannot overflow.
+	if retention <= r.Window || retention-r.Window <= r.AnchorTolerance {
+		return fmt.Errorf("history_retention must exceed %s.window + anchor_tolerance", prefix)
+	}
+	return nil
+}
+
+func (c Config) endpointIDs() (map[string]bool, error) {
+	if len(c.Endpoints) > MaxEndpoints {
+		return nil, fmt.Errorf("endpoints must contain at most %d destinations", MaxEndpoints)
+	}
+	ids := map[string]bool{}
+	envs := map[string]bool{}
+	for i, e := range c.Endpoints {
+		if !ValidID(e.ID) || ids[e.ID] {
+			return nil, fmt.Errorf("endpoints[%d].id must be valid and unique", i)
 		}
 		ids[e.ID] = true
-		if n := utf8.RuneCountInString(strings.TrimSpace(e.Name)); n < 1 || n > 80 {
-			return fmt.Errorf("endpoints[%d].name must contain 1..80 characters", i)
+		if !ValidName(e.Name) {
+			return nil, fmt.Errorf("endpoints[%d].name must contain 1..%d characters", i, MaxDisplayName)
 		}
 		for _, env := range []string{e.URLEnv, e.HeadersEnv} {
 			if !envPattern.MatchString(env) || envs[env] {
-				return fmt.Errorf("endpoints[%d] secret environment names must be valid, distinct and not reused", i)
+				return nil, fmt.Errorf("endpoints[%d] secret environment names must be valid, distinct and not reused", i)
 			}
 			envs[env] = true
 		}
 	}
-	return nil
-}
-
-// ValidateTemplates validates reusable template definitions.
-func ValidateTemplates(base Config, templates []AlertTemplate, endpoints []Endpoint) error {
-	if len(templates) > 30 {
-		return fmt.Errorf("templates must contain at most 30 entries")
+	if c.DefaultWebhookID != "" && !ids[c.DefaultWebhookID] {
+		return nil, fmt.Errorf("default_webhook_id must reference an endpoint")
 	}
-	ids := map[string]bool{}
-	endpointIDs := map[string]bool{}
-	for _, e := range endpoints {
-		endpointIDs[e.ID] = true
-	}
-	for i, t := range templates {
-		if !idPattern.MatchString(t.ID) || ids[t.ID] {
-			return fmt.Errorf("templates[%d].id must be valid and unique", i)
-		}
-		ids[t.ID] = true
-		if n := utf8.RuneCountInString(strings.TrimSpace(t.Name)); n < 1 || n > 80 {
-			return fmt.Errorf("templates[%d].name must contain 1..80 characters", i)
-		}
-		if len(t.Strategies) > 10 {
-			return fmt.Errorf("templates[%d].strategies must contain at most 10 conditions", i)
-		}
-		stratIDs := map[string]bool{}
-		for j, s := range t.Strategies {
-			if !idPattern.MatchString(s.ID) || stratIDs[s.ID] {
-				return fmt.Errorf("templates[%d].strategies[%d].id must be valid and unique within template", i, j)
-			}
-			stratIDs[s.ID] = true
-			if s.WebhookID != "" && !endpointIDs[s.WebhookID] {
-				return fmt.Errorf("templates[%d].strategies[%d].webhook_id must reference an endpoint", i, j)
-			}
-			r := s.Strategy.rule("binance", "BTCUSDT")
-			r.ID = s.ID
-			r.WebhookID = s.WebhookID
-			check := base
-			check.Endpoints = endpoints
-			if s.WebhookID == "" {
-				check.Alerts = nil
-			}
-			check.Rules = []model.Rule{r}
-			if err := check.validateRules(); err != nil {
-				return fmt.Errorf("templates[%d].strategies[%d]: %w", i, j, err)
-			}
-		}
-	}
-	return nil
+	return ids, nil
 }

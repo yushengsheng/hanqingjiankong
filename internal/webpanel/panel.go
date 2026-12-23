@@ -1,6 +1,7 @@
 package webpanel
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -15,24 +16,25 @@ import (
 	"sync"
 	"time"
 
+	"marketwatch/internal/blackfriday"
 	"marketwatch/internal/config"
 	"marketwatch/internal/diagnostics"
+	"marketwatch/internal/model"
+	"marketwatch/internal/provider"
 )
 
 type Options struct {
-	Config    config.Config
-	StatePath string
-	Auth      Auth
-	Secrets   map[string]string
-	Apply     func(config.Config, map[string]string, func() error) error
-	Status    func() any
+	Config      config.Config
+	StatePath   string
+	Auth        Auth
+	Secrets     map[string]string
+	Apply       func(config.Config, map[string]string, func() error) error
+	Status      func(context.Context) any
+	BlackFriday func() blackfriday.Snapshot
+	StockChart  func(context.Context, config.Config, string, time.Time) ([]model.Quote, error)
+	StockMarket func(context.Context, string, time.Time) (daily, intraday []provider.StockBar, session model.StockSession)
 	// Diagnostics receives the current successfully applied configuration, never startup state.
-	Diagnostics  func(context.Context, config.Config) diagnostics.Snapshot
-	StockSymbols func(string, int, int) any
-	SpotSymbols  func(string, int, int) any
-
-	// EquationEvents reads the separately collected event store; never fetches upstream.
-	EquationEvents     func(context.Context, string, string, int) (any, error)
+	Diagnostics        func(context.Context, config.Config) diagnostics.Snapshot
 	TrustLoopbackProxy bool
 }
 type session struct {
@@ -44,32 +46,35 @@ type rateEntry struct {
 	until time.Time
 }
 type Panel struct {
-	mu                   sync.Mutex
-	opt                  Options
-	sessions             map[[32]byte]session
-	rates                map[string]rateEntry
-	loginSlot            chan struct{}
-	cfg                  config.Config
-	secrets              map[string]string
-	revision             string
-	lastWebhookTest      *webhookTestResult
-	webhookTests         map[string]webhookTestResult
-	webhookTestOrder     []string
-	webhookTestBusy      bool
-	webhookTestUntil     time.Time
-	binanceCatalogBusy   bool
-	binanceCatalogLookup binanceCatalogLookupFunc
+	mu               sync.Mutex
+	board            marketBoard
+	meta             marketMetaCache
+	opt              Options
+	sessions         map[[32]byte]session
+	rates            map[string]rateEntry
+	loginSlot        chan struct{}
+	cfg              config.Config
+	secrets          map[string]string
+	revision         string
+	lastWebhookTest  *webhookTestResult
+	webhookTests     map[string]webhookTestResult
+	webhookTestOrder []string
+	webhookTestBusy  bool
+	webhookTestUntil time.Time
+	telegramTest     telegramTest
 }
 
 func New(opt Options) (*Panel, error) {
 	if !opt.Auth.valid() || opt.StatePath == "" || opt.Apply == nil || opt.Status == nil {
 		return nil, errors.New("面板初始化参数无效")
 	}
-	data, err := config.Marshal(opt.Config)
+	cfg, data, err := config.PrepareSnapshot(opt.Config)
 	if err != nil {
 		return nil, err
 	}
-	p := &Panel{opt: opt, sessions: map[[32]byte]session{}, rates: map[string]rateEntry{}, loginSlot: make(chan struct{}, 1), cfg: opt.Config, secrets: cloneSecrets(opt.Secrets), binanceCatalogLookup: fetchBinanceCatalogCount}
+	p := &Panel{opt: opt, sessions: map[[32]byte]session{}, rates: map[string]rateEntry{}, loginSlot: make(chan struct{}, 1), cfg: cfg, secrets: cloneSecrets(opt.Secrets)}
+	// Startup inputs are now owned by the live snapshot.
+	p.opt.Config, p.opt.Secrets = config.Config{}, nil
 	p.revision = revisionOf(data, p.secrets)
 	return p, nil
 }
@@ -100,21 +105,7 @@ func reply(w http.ResponseWriter, status int, v any) {
 func reject(w http.ResponseWriter, status int, message string) {
 	reply(w, status, map[string]string{"error": message})
 }
-func decode(w http.ResponseWriter, r *http.Request, v any) error {
-	if strings.Split(r.Header.Get("Content-Type"), ";")[0] != "application/json" {
-		return errors.New("需要 JSON 请求")
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 128<<10)
-	d := json.NewDecoder(r.Body)
-	d.DisallowUnknownFields()
-	if err := d.Decode(v); err != nil {
-		return errors.New("请求格式无效或过大")
-	}
-	if err := d.Decode(new(any)); err != io.EOF {
-		return errors.New("请求只能包含一个 JSON 对象")
-	}
-	return nil
-}
+
 func sameOrigin(r *http.Request) bool {
 	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
 		return false
@@ -154,130 +145,156 @@ func (p *Panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/") {
-		p.mu.Lock()
-		cookie, err := r.Cookie("__Host-market-session")
-		var s session
-		var key [32]byte
-		if err == nil {
-			key = sha256.Sum256([]byte(cookie.Value))
-			s = p.sessions[key]
-		}
-		authed := err == nil && s.expires.After(time.Now())
-		if !authed {
-			delete(p.sessions, key)
-		}
-		if !authed {
-			p.mu.Unlock()
-			reject(w, 401, "请先登录")
-			return
-		}
-		if r.Method == "POST" && subtle.ConstantTimeCompare([]byte(s.csrf), []byte(r.Header.Get("X-CSRF-Token"))) != 1 {
-			p.mu.Unlock()
-			reject(w, 403, "安全校验失败，请刷新后重试")
-			return
-		}
-		switch {
-		case r.URL.Path == "/api/session" && r.Method == "GET":
-			p.mu.Unlock()
-			reply(w, 200, map[string]string{"csrf": s.csrf})
-			return
-		case r.URL.Path == "/api/logout" && r.Method == "POST":
-			delete(p.sessions, key)
-			p.mu.Unlock()
-			http.SetCookie(w, &http.Cookie{Name: "__Host-market-session", Value: "", Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
-			reply(w, 200, map[string]string{"message": "已退出"})
-			return
-		case r.URL.Path == "/api/settings" && r.Method == "GET":
-			if _, err := config.Grouped(p.cfg); err != nil {
-				p.mu.Unlock()
-				reject(w, 422, "旧配置无法自动合并为统一策略：每个市场最多100个标的、10条策略，合计最多500个应用条件。请先备份并精简旧配置，或联系管理员协助迁移；原监控继续运行。")
-				return
-			}
-			doc := p.publicSettings()
-			p.mu.Unlock()
-			reply(w, 200, doc)
-			return
-		case r.URL.Path == "/api/symbol-alerts" && r.Method == "POST":
-			p.saveSymbolAlerts(w, r)
-			p.mu.Unlock()
-			return
-		case r.URL.Path == "/api/webhooks" && r.Method == "POST":
-			p.saveWebhooks(w, r)
-			p.mu.Unlock()
-			return
-		case r.URL.Path == "/api/alert-templates" && r.Method == "POST":
-			p.saveAlertTemplates(w, r)
-			p.mu.Unlock()
-			return
-		case r.URL.Path == "/api/watchlist" && r.Method == "POST":
-			p.saveWatchlist(w, r)
-			p.mu.Unlock()
-			return
-		case r.URL.Path == "/api/extreme-settings" && r.Method == "POST":
-			p.saveExtremeSettings(w, r)
-			p.mu.Unlock()
-			return
-		case r.URL.Path == "/api/binance-stocks-catalog":
-			p.mu.Unlock()
-			p.binanceCatalog(w, r, key)
-			return
-		case r.URL.Path == "/api/equation-events":
-			p.mu.Unlock()
-			p.equationEvents(w, r)
-			return
-		case r.URL.Path == "/api/stock-extreme-symbols" && r.Method == "GET":
-			p.mu.Unlock()
-			p.stockExtremeSymbols(w, r)
-			return
-		case r.URL.Path == "/api/spot-extreme-symbols" && r.Method == "GET":
-			p.mu.Unlock()
-			readExtremeSymbols(w, r, "现货", p.opt.SpotSymbols)
-			return
-		case r.URL.Path == "/api/settings" && r.Method == "POST":
-			p.save(w, r)
-			p.mu.Unlock()
-			return
-		case r.URL.Path == "/api/webhook/test" && r.Method == "POST":
-			p.manualWebhookTest(w, r)
-			return
-		case r.URL.Path == "/api/webhook/status" && r.Method == "GET":
-			target := r.URL.Query().Get("webhook_id")
-			if _, ok := p.webhookTestEndpoint(target); !ok {
-				p.mu.Unlock()
-				reject(w, 400, "请选择已保存的Webhook目标")
-				return
-			}
-			doc := p.webhookStatus(target)
-			p.mu.Unlock()
-			reply(w, 200, doc)
-			return
-		case r.URL.Path == "/api/diagnostics" && r.Method == "GET":
-			cfg := p.cfg
-			callback := p.opt.Diagnostics
-			p.mu.Unlock()
-			if callback == nil {
-				reject(w, http.StatusServiceUnavailable, "诊断暂不可用")
-				return
-			}
-			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-			defer cancel()
-			reply(w, 200, callback(ctx, cfg))
-			return
-		case r.URL.Path == "/api/status" && r.Method == "GET":
-			p.mu.Unlock()
-			replyStatus(w, r, p.opt.Status())
-			return
-		default:
-			p.mu.Unlock()
-			reject(w, 404, "接口不存在")
-			return
-		}
+		p.serveAPI(w, r)
+		return
 	}
 	if r.Method != "GET" {
 		reject(w, 404, "页面不存在")
 		return
 	}
 	p.serveAsset(w, r)
+}
+
+func (p *Panel) serveAPI(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	cookie, err := r.Cookie("__Host-market-session")
+	var s session
+	var key [32]byte
+	if err == nil {
+		key = sha256.Sum256([]byte(cookie.Value))
+		s = p.sessions[key]
+	}
+	if err != nil || !s.expires.After(time.Now()) {
+		delete(p.sessions, key)
+		p.mu.Unlock()
+		reject(w, 401, "请先登录")
+		return
+	}
+	if r.Method == http.MethodPost {
+		if subtle.ConstantTimeCompare([]byte(s.csrf), []byte(r.Header.Get("X-CSRF-Token"))) != 1 {
+			p.mu.Unlock()
+			reject(w, 403, "安全校验失败，请刷新后重试")
+			return
+		}
+		if r.URL.Path == "/api/logout" {
+			delete(p.sessions, key)
+			p.mu.Unlock()
+			http.SetCookie(w, &http.Cookie{Name: "__Host-market-session", Value: "", Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+			reply(w, 200, map[string]string{"message": "已退出"})
+			return
+		}
+		p.mu.Unlock()
+		p.writeAPI(w, r, key, s)
+		return
+	}
+
+	// Snapshot panel-owned state before encoding a response or starting I/O.
+	var doc any
+	switch r.URL.Path {
+	case "/api/session":
+		doc = map[string]string{"csrf": s.csrf}
+	case "/api/settings":
+		settings := p.publicSettings()
+		p.mu.Unlock()
+		settings.ExternalLinks = p.loadExternalLinks()
+		reply(w, 200, settings)
+		return
+	case "/api/webhook/status":
+		target := r.URL.Query().Get("webhook_id")
+		if _, ok := p.webhookTestEndpoint(target); !ok {
+			p.mu.Unlock()
+			reject(w, 400, "请选择已保存的Webhook目标")
+			return
+		}
+		doc = p.webhookStatus(target)
+	default:
+		cfg := p.cfg
+		p.mu.Unlock()
+		p.readAPI(w, r, cfg)
+		return
+	}
+	p.mu.Unlock()
+	reply(w, 200, doc)
+}
+
+func (p *Panel) readAPI(w http.ResponseWriter, r *http.Request, cfg config.Config) {
+	base, timeout := cfg.Binance.BaseURL, cfg.RequestTimeout
+	switch r.URL.Path {
+	case "/api/black-friday":
+		if p.opt.BlackFriday == nil {
+			reject(w, http.StatusServiceUnavailable, "优惠数据暂不可用")
+			return
+		}
+		replyStatus(w, r, p.opt.BlackFriday())
+	case "/api/markets":
+		p.markets(w, r, base, timeout)
+	case "/api/market-history":
+		p.marketHistory(w, r, base, timeout)
+	case "/api/equity-history":
+		p.equityHistory(w, r, cfg)
+	case "/api/market-meta":
+		p.marketMeta(w, r, base, timeout)
+	case "/api/status":
+		replyStatus(w, r, p.opt.Status(r.Context()))
+	case "/api/diagnostics":
+		callback := p.opt.Diagnostics
+		if callback == nil {
+			reject(w, http.StatusServiceUnavailable, "诊断暂不可用")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		reply(w, 200, callback(ctx, cfg))
+	default:
+		reject(w, 404, "接口不存在")
+	}
+}
+
+// Read the bounded upload outside the panel lock. Check the session again
+// before the handler validates and applies the change.
+func (p *Panel) writeAPI(w http.ResponseWriter, r *http.Request, key [32]byte, authenticated session) {
+	var write http.HandlerFunc
+	switch r.URL.Path {
+	case "/api/symbol-alerts":
+		write = p.saveSymbolAlerts
+	case "/api/alert-batch":
+		write = p.saveAlertBatch
+	case "/api/webhooks":
+		write = p.saveWebhooks
+	case "/api/telegram":
+		write = p.saveTelegram
+	case "/api/telegram/test":
+		write = p.testTelegram
+	case "/api/alert-templates":
+		write = p.saveAlertTemplates
+	case "/api/watchlist":
+		write = p.saveWatchlist
+	case "/api/external-links":
+		write = p.saveExternalLinks
+	case "/api/settings":
+		write = p.save
+	case "/api/webhook/test":
+		write = p.manualWebhookTest
+	default:
+		reject(w, 404, "接口不存在")
+		return
+	}
+	// Keep each handler's validation errors. Never decode a partial upload.
+	var body []byte
+	if isJSONRequest(r) {
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxJSONBodyBytes))
+		if err == nil {
+			body = data
+		}
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sessions[key] != authenticated || !authenticated.expires.After(time.Now()) {
+		reject(w, 401, "请先登录")
+		return
+	}
+	write(w, r)
 }
 
 // proxyClient accepts forwarded identity only from an explicitly enabled local
@@ -352,7 +369,11 @@ func (p *Panel) login(w http.ResponseWriter, r *http.Request) {
 		reject(w, 429, "登录繁忙，请稍后重试")
 		return
 	}
-	if !p.opt.Auth.verify(strings.TrimSpace(body.Username), body.Password) {
+	username := body.Username
+	if username != p.opt.Auth.Username {
+		username = strings.TrimSpace(username)
+	}
+	if !p.opt.Auth.verify(username, body.Password) {
 		reject(w, 401, "用户名或密码错误")
 		return
 	}

@@ -7,7 +7,7 @@ import (
 )
 
 func TestStocksSourceRoundTripAndWSValidation(t *testing.T) {
-	const base = "equity_source: binance_stocks\nmarkets:\n  alpaca:\n    symbols: [QQQUSDT, AAPL]\n    strategies: []\nalerts: []\n"
+	const base = "equity_source: binance_stocks\nmarkets:\n  alpaca:\n    symbols: [QQQUSDT, AAPL]\nalerts: []\n"
 	cfg, err := Parse([]byte(base))
 	if err != nil {
 		t.Fatal(err)

@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"crypto/tls"
-
 	"errors"
 	"fmt"
 	"io"
@@ -11,62 +10,27 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"time"
 
 	"marketwatch/internal/config"
 	"marketwatch/internal/diagnostics"
-	"marketwatch/internal/equation"
-	"marketwatch/internal/extreme"
+	"marketwatch/internal/model"
+	"marketwatch/internal/provider"
 	watchruntime "marketwatch/internal/runtime"
+	"marketwatch/internal/store"
 	"marketwatch/internal/webpanel"
 )
 
-func startEquationCollector(ctx context.Context, statePath string, logger *slog.Logger) (func(context.Context, string, string, int) (any, error), func()) {
-	service, err := equation.New(statePath + ".equation.db")
-	if err != nil {
-		logger.Warn("方程式异动初始化失败，原监控继续运行")
-		return func(context.Context, string, string, int) (any, error) { return equation.Unavailable(), nil }, func() {}
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if err := service.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			logger.Warn("方程式异动采集已降级，原监控继续运行")
-		}
-	}()
-	return func(ctx context.Context, ch, before string, limit int) (any, error) {
-		return service.Snapshot(ctx, ch, before, limit)
-	}, func() { _ = service.Close(); <-done }
-}
-
 func newDiagnosticsReader(configPath string) func(context.Context, config.Config) diagnostics.Snapshot {
-	// The Telegram worker belongs to this installed project, not a configurable HTTP target.
-	telegramPath := ""
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		telegramPath = filepath.Join(home, ".local", "state", "market-watch-telegram", "state.db")
-	}
-	collector := diagnostics.New(telegramPath)
+	collector := diagnostics.New()
 	return func(ctx context.Context, cfg config.Config) diagnostics.Snapshot {
-		path := cfg.Database
-		if path != "" && !filepath.IsAbs(path) {
-			path = filepath.Join(filepath.Dir(configPath), path)
-		}
-		if path != "" && cfg.DryRun {
-			path += ".dry-run"
-		}
-		snapshot := collector.Get(ctx, path)
+		snapshot := collector.Get(ctx, watchruntime.DatabasePath(cfg, configPath))
 		snapshot.Version = Version
 		return snapshot
 	}
 }
 
-func serveWeb(ctx context.Context, cfg config.Config, secrets map[string]string, configPath, statePath, authPath, certPath, keyPath, listen string, out, errOut io.Writer, proxyMode ...bool) int {
-	return serveWebWithSpotDirectory(ctx, cfg, secrets, configPath, statePath, authPath, certPath, keyPath, listen, out, errOut, nil, len(proxyMode) > 0 && proxyMode[0])
-}
-
-func serveWebWithSpotDirectory(ctx context.Context, cfg config.Config, secrets map[string]string, configPath, statePath, authPath, certPath, keyPath, listen string, out, errOut io.Writer, spotDirectory *extreme.SpotDirectory, behindProxy bool, setupFiles ...string) int {
+func serveWeb(ctx context.Context, cfg config.Config, secrets map[string]string, configPath, statePath, authPath, certPath, keyPath, listen string, out, errOut io.Writer, behindProxy bool, setupPath string) int {
 	if _, _, err := net.SplitHostPort(listen); err != nil {
 		fmt.Fprintln(errOut, "监听地址应为IP:端口")
 		return 2
@@ -78,10 +42,6 @@ func serveWebWithSpotDirectory(ctx context.Context, cfg config.Config, secrets m
 			fmt.Fprintln(errOut, "反向代理模式必须只监听本机IP")
 			return 2
 		}
-	}
-	setupPath := "data/panel-setup.json"
-	if len(setupFiles) > 0 {
-		setupPath = setupFiles[0]
 	}
 	var err error
 	var pair tls.Certificate
@@ -96,22 +56,27 @@ func serveWebWithSpotDirectory(ctx context.Context, cfg config.Config, secrets m
 	// Validate the panel and acquire its listener before taking the database lock.
 	// These callbacks are reachable only after controller.New succeeds and Serve starts.
 	var controller *watchruntime.Controller
-	var equationEvents func(context.Context, string, string, int) (any, error)
+	offers := webpanel.NewBlackFriday(statePath)
 	panel, err := webpanel.NewSetupRouter(webpanel.SetupOptions{AuthPath: authPath, SetupPath: setupPath, TrustLoopbackProxy: behindProxy, Factory: func(auth webpanel.Auth) (http.Handler, error) {
 		return webpanel.New(webpanel.Options{Config: cfg, StatePath: statePath, Auth: auth, Secrets: secrets, TrustLoopbackProxy: behindProxy,
 			Apply: func(next config.Config, values map[string]string, commit func() error) error {
 				return controller.Apply(next, values, commit)
 			},
-			Status:      func() any { return controller.Status() },
+			Status:      func(ctx context.Context) any { return controller.Status(ctx) },
+			BlackFriday: offers.Snapshot,
 			Diagnostics: newDiagnosticsReader(configPath),
-			EquationEvents: func(ctx context.Context, ch, before string, limit int) (any, error) {
-				if equationEvents == nil {
-					return equation.Unavailable(), nil
-				}
-				return equationEvents(ctx, ch, before, limit)
+			StockMarket: func(ctx context.Context, symbol string, now time.Time) ([]provider.StockBar, []provider.StockBar, model.StockSession) {
+				// Keep the public reference reads out of the monitoring loop.
+				client := &http.Client{Timeout: 5 * time.Second}
+				dailyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				daily, _ := provider.StockDaily(dailyCtx, client, symbol, now)
+				cancel()
+				bars, _ := provider.StockIntraday(ctx, client, symbol, now)
+				return daily, bars, controller.StockSession(symbol)
 			},
-			StockSymbols: func(q string, offset, limit int) any { return controller.StockSymbols(q, offset, limit) },
-			SpotSymbols:  func(q string, offset, limit int) any { return controller.SpotSymbols(q, offset, limit) },
+			StockChart: func(ctx context.Context, current config.Config, symbol string, now time.Time) ([]model.Quote, error) {
+				return store.StockChart(ctx, watchruntime.DatabasePath(current, configPath), symbol, now)
+			},
 		})
 	}})
 	if err != nil {
@@ -126,31 +91,23 @@ func serveWebWithSpotDirectory(ctx context.Context, cfg config.Config, secrets m
 	defer listener.Close()
 	controller, err = watchruntime.New(cfg, configPath, secrets, logger, out)
 	if err != nil {
+		if errors.Is(err, store.ErrAmbiguousPath) {
+			fmt.Fprintln(errOut, store.ErrAmbiguousPath)
+			return 1
+		}
 		fmt.Fprintln(errOut, "监控初始化失败，请检查配置、凭据和数据目录")
 		return 1
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	if err := controller.EnableStockRadar(statePath+".binance-stock-prices.json", panel.BinanceCatalogCredential, statePath+".stock-market-caps.json"); err != nil {
-		cancel()
-		_ = controller.Run(workerCtx)
-		fmt.Fprintln(errOut, "美股极端监控初始化失败")
-		return 1
-	}
-	if spotDirectory != nil {
-		if err := controller.EnableSpotDirectory(spotDirectory); err != nil {
-			cancel()
-			_ = controller.Run(workerCtx)
-			fmt.Fprintln(errOut, "现货极端监控目录初始化失败")
-			return 1
-		}
-	}
-	equationCallback, closeEquation := startEquationCollector(workerCtx, statePath, logger)
-	equationEvents = equationCallback
-	defer closeEquation()
 	server := &http.Server{Handler: panel, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(io.Discard, "", 0), TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}}}
 	controllerDone := make(chan error, 1)
 	serverDone := make(chan error, 1)
+	offersDone := make(chan struct{})
+	go func() {
+		defer close(offersDone)
+		offers.Run(workerCtx)
+	}()
 	go func() { controllerDone <- controller.Run(workerCtx) }()
 	var httpListener net.Listener = listener
 	if !behindProxy {
@@ -179,6 +136,11 @@ func serveWebWithSpotDirectory(ctx context.Context, cfg config.Config, secrets m
 	defer done()
 	if err = shutdownWeb(shutdownCtx, server, controllerDone, serverDone); err != nil {
 		logger.Error("服务停止失败或超时")
+		code = 1
+	}
+	select {
+	case <-offersDone:
+	case <-shutdownCtx.Done():
 		code = 1
 	}
 	return code

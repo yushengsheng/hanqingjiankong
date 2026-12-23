@@ -13,9 +13,9 @@ func TestCacheSingleFlightExpiryAndSourceChanges(t *testing.T) {
 		t.Run(map[bool]string{true: "success", false: "failure"}[available], func(t *testing.T) {
 			now := time.Unix(1100, 0)
 			var calls atomic.Int64
-			c := New("test-only.db")
+			c := New()
 			c.now = func() time.Time { return now }
-			c.read = func(ctx context.Context, source, telegram string, stamp time.Time) Snapshot {
+			c.read = func(ctx context.Context, source string, stamp time.Time) Snapshot {
 				calls.Add(1)
 				deadline, ok := ctx.Deadline()
 				if !ok || time.Until(deadline) > 2100*time.Millisecond {
@@ -47,5 +47,24 @@ func TestCacheSingleFlightExpiryAndSourceChanges(t *testing.T) {
 				t.Fatal("hot-reloaded source reused wrong cached DB")
 			}
 		})
+	}
+}
+
+func TestCancelledReaderDoesNotPoisonCache(t *testing.T) {
+	c := New()
+	calls := 0
+	ctx, cancel := context.WithCancel(t.Context())
+	c.read = func(ctx context.Context, _ string, now time.Time) Snapshot {
+		calls++
+		if calls == 1 {
+			cancel()
+			<-ctx.Done()
+			return Snapshot{CheckedAt: now}
+		}
+		return Snapshot{CheckedAt: now, Webhook: Storage{Available: true}}
+	}
+	c.Get(ctx, "a")
+	if !c.Get(t.Context(), "a").Webhook.Available || calls != 2 {
+		t.Fatal("cancelled read was cached as an outage")
 	}
 }

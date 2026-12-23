@@ -2,6 +2,7 @@ package webpanel
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -18,7 +19,13 @@ import (
 func setupPanel(t *testing.T) (*Panel, string) {
 	t.Helper()
 	dir := t.TempDir()
-	cfg, err := config.Parse([]byte("rules:\n - id: btc\n   market: binance\n   symbol: BTCUSDT\n   window: 1h\n   threshold_percent: 5\n   direction: both\n"))
+	cfg, err := config.Parse([]byte(`markets:
+  binance: {symbols: [BTCUSDT]}
+  alpaca: {symbols: []}
+endpoints:
+  - {id: default, name: Test, url_env: TEST_PANEL_URL, headers_env: TEST_PANEL_HEADERS}
+alerts: []
+`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,7 +33,7 @@ func setupPanel(t *testing.T) (*Panel, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := New(Options{Config: cfg, StatePath: filepath.Join(dir, "panel-state.json"), Auth: auth, Apply: func(_ config.Config, _ map[string]string, commit func() error) error { return commit() }, Status: func() any { return map[string]any{"running": true} }})
+	p, err := New(Options{Config: cfg, StatePath: filepath.Join(dir, "panel-state.json"), Auth: auth, Apply: func(_ config.Config, _ map[string]string, commit func() error) error { return commit() }, Status: func(context.Context) any { return map[string]any{"running": true} }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +101,7 @@ func TestSaveIsValidatedAtomicAndSecretsNeverReadBack(t *testing.T) {
 	var doc map[string]any
 	json.Unmarshal(w.Body.Bytes(), &doc)
 	doc["poll_interval"] = "15s"
-	doc["webhook_url"] = "https://example.invalid/hook?token=NEVER-READ-BACK"
+	p.secrets[p.cfg.Endpoints[0].URLEnv] = "https://example.invalid/NEVER-READ-BACK"
 	data, _ := json.Marshal(doc)
 	w = request(p, "POST", "/api/settings", string(data), cookie, csrf)
 	if w.Code != 200 {
@@ -246,16 +253,13 @@ func mustMarshalConfig(t *testing.T, c config.Config) []byte {
 	return b
 }
 
-func TestDryRunCannotBeDisabledWithoutWebhook(t *testing.T) {
+func TestLiveRuleRequiresConfiguredWebhook(t *testing.T) {
 	p, _ := setupPanel(t)
-	cookie, csrf := login(t, p)
-	w := request(p, "GET", "/api/settings", "", cookie, "")
-	var doc map[string]any
-	json.Unmarshal(w.Body.Bytes(), &doc)
-	doc["dry_run"] = false
-	w = request(p, "POST", "/api/settings", string(mustJSON(doc)), cookie, csrf)
-	if w.Code != 400 {
-		t.Fatal("live mode without webhook accepted by panel")
+	p.cfg.DryRun = false
+	p.secrets[p.cfg.Endpoints[0].URLEnv] = ""
+	w := directAlertAPI(p, p.saveSymbolAlerts, alertFixtureBody(p, "binance", "BTCUSDT", "default"))
+	if w.Code != 400 || len(p.cfg.Rules) != 0 {
+		t.Fatal("saved a live rule without a Webhook")
 	}
 }
 

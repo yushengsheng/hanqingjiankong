@@ -112,6 +112,26 @@ def extract_release(archive, target, version, arch):
     validate_version(version)
     require(arch in ('amd64', 'arm64'), '不支持的架构')
     require(Path(archive).stat().st_size <= MAX_ARCHIVE, '压缩包过大')
+    target = Path(target)
+    require(not os.path.lexists(target), '候选目录已存在')
+    # Never expose unchecked members or make a binary executable before all
+    # hashes pass. Keeping staging on the same filesystem avoids a second copy.
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        stage = Path(temp)
+        manifest = read_release(archive, stage, version, arch)
+        target.mkdir(mode=0o755)
+        for item in stage.iterdir():
+            item.rename(target / item.name)
+    for name in PAYLOAD | {MANIFEST}:
+        (target / name).chmod(0o555 if name == 'bin/market-watch' else 0o444)
+    for folder in target.rglob('*'):
+        if folder.is_dir():
+            folder.chmod(0o555)
+    target.chmod(0o555)
+    return manifest
+
+
+def read_release(archive, stage, version, arch):
     files = {}
     total = 0
     try:
@@ -133,34 +153,33 @@ def extract_release(archive, target, version, arch):
                 limit = MAX_CONTENT if info.name == 'bin/market-watch' else 64 * 1024
                 total += info.size
                 require(0 < info.size <= limit and total <= MAX_CONTENT, '压缩包解压大小超限')
-                files[info.name] = tar.read(info.size)
-                require(len(files[info.name]) == info.size, '压缩包截断')
+                path = stage / info.name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                remaining = info.size
+                checksum = hashlib.sha256()
+                with path.open('xb') as out:
+                    while remaining:
+                        chunk = tar.read(min(remaining, 256 * 1024))
+                        require(chunk, '压缩包截断')
+                        out.write(chunk)
+                        checksum.update(chunk)
+                        remaining -= len(chunk)
+                files[info.name] = checksum.hexdigest()
                 padding = (-info.size) % 512
                 require(tar.read(padding) == b'\0' * padding, '压缩包成员填充无效')
     except (tarfile.TarError, OSError, EOFError, UnicodeError) as exc:
         raise InstallError('发行包不可读取') from exc
     require(set(files) == PAYLOAD | {MANIFEST}, '发行包文件不完整')
     try:
-        manifest = json.loads(files[MANIFEST])
-    except (ValueError, UnicodeError) as exc:
+        manifest = json.loads((stage / MANIFEST).read_bytes())
+    except (OSError, ValueError, UnicodeError) as exc:
         raise InstallError('发行清单无效') from exc
     require(isinstance(manifest, dict) and set(manifest) == {'schema', 'version', 'os', 'arch', 'files'} and manifest['schema'] == 1
             and manifest['version'] == version and manifest['os'] == 'linux' and manifest['arch'] == arch,
             '发行清单版本/架构无效')
     require(isinstance(manifest['files'], dict) and set(manifest['files']) == PAYLOAD, '发行清单文件白名单不符')
     for name in PAYLOAD:
-        require(hashlib.sha256(files[name]).hexdigest() == manifest['files'][name], '包内文件hash不符')
-    require(not Path(target).exists(), '候选目录已存在')
-    Path(target).mkdir(mode=0o755)
-    for name, content in files.items():
-        path = Path(target) / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(content)
-        path.chmod(0o555 if name == 'bin/market-watch' else 0o444)
-    for folder in sorted(Path(target).rglob('*'), reverse=True):
-        if folder.is_dir():
-            folder.chmod(0o555)
-    Path(target).chmod(0o555)
+        require(files[name] == manifest['files'][name], '包内文件hash不符')
     return manifest
 
 
@@ -181,7 +200,7 @@ def download(url, target, limit):
     require(parsed.scheme == 'https' and parsed.hostname in ('github.com', 'api.github.com', 'api.ipify.org'), '禁止自定义下载源')
     # Explicit no cookie jar, no .netrc, no user proxy environment.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), SafeRedirect())
-    request = urllib.request.Request(url, headers={'User-Agent': 'market-watch-installer/0.9.0', 'Accept': 'application/json' if parsed.hostname == 'api.github.com' else '*/*'})
+    request = urllib.request.Request(url, headers={'User-Agent': 'market-watch-installer/0.10.0', 'Accept': 'application/json' if parsed.hostname == 'api.github.com' else '*/*'})
     try:
         with opener.open(request, timeout=30) as response, Path(target).open('xb') as output:
             size = 0
@@ -405,12 +424,16 @@ class Manager:
             require(len(record) == 7 and record[5] == VAR and record[6] in ('/usr/sbin/nologin', '/sbin/nologin'), '现有marketwatch账户归属不明；拒绝复用')
         self.run('chown', 'marketwatch:marketwatch', self.p(VAR + '/data'))
 
-    def validate_candidate(self, candidate, version, config):
+    def validate_candidate(self, candidate, version, config, *, check_panel=False):
         binary = Path(candidate) / 'bin/market-watch'
         # Archive and per-file hashes have already passed. Run unprivileged.
         output = self.run('runuser', '-u', 'marketwatch', '--', binary, '--version').strip()
         require(output == version, '二进制--version与发行标签不符')
-        self.run('runuser', '-u', 'marketwatch', '--', binary, '--config', config, '--check')
+        check = ['--config', config, '--check']
+        if check_panel:
+            # Match the service even on first use: a missing state file falls back to YAML.
+            check.extend(['--state-file', self.p(VAR + '/data/panel-state.json')])
+        self.run('runuser', '-u', 'marketwatch', '--', binary, *check)
 
     def certificate_usable(self, fullchain, key, host):
         # Certbot live symlinks are expected; do not print or read private key contents.
@@ -624,7 +647,7 @@ class Manager:
         try:
             self.validate_candidate(installed, version, config)
             self.prepare_tls(installed, marker)
-            # Only a new installation may create setup state. Never call legacy --init-web.
+            # Only a new installation may create setup state.
             self.run('runuser', '-u', 'marketwatch', '--', installed / 'bin/market-watch', '--init-setup',
                 '--auth-file', self.p(VAR + '/data/panel-auth.json'), '--setup-file', self.p(VAR + '/data/panel-setup.json'))
             values = {'HOST': host, 'PUBLIC_PORT': public_port, 'INTERNAL_PORT': marker['internal_port'],
@@ -716,61 +739,57 @@ class Manager:
         if version == marker['version']:
             print('已是 ' + version + '；端口/认证/数据未改变')
             return marker
-        require(tuple(map(int, version[1:].split('.'))) > tuple(map(int, marker['version'][1:].split('.'))), 'update拒绝降级')
+        target = tuple(map(int, version[1:].split('.')))
+        require(target > tuple(map(int, marker['version'][1:].split('.'))), 'update拒绝降级')
         self.release_matches(candidate, version, manifest)
         config = self.p(ETC + '/config.yaml')
         self.safe(config)
         old_config = config.read_bytes()
         destination = self.move_candidate(candidate, version)
-        # All downloads/hash/version/config validation precede stopping the old service.
-        self.validate_candidate(destination, version, config)
-        old_marker = self.p(ETC + '/install.json').read_bytes()
-        old_auth = self.p(VAR + '/data/panel-auth.json')
-        self.run('systemctl', 'stop', UNIT)
-        backup = None
-        auth_bytes = None
-        auth_captured = False
+        # Validate on the installation filesystem (the download directory may be noexec).
+        # move_candidate refuses existing paths, so only this new copy can be removed.
         try:
-            auth_bytes = old_auth.read_bytes() if old_auth.exists() else None
-            auth_captured = True
+            self.validate_candidate(destination, version, config, check_panel=target >= (0, 10, 0))
+        except BaseException:
+            shutil.rmtree(destination)
+            raise
+        auth = self.p(VAR + '/data/panel-auth.json')
+        next_marker = dict(marker, version=version, binary_sha256=manifest['files']['bin/market-watch'])
+        try:
+            self.run('systemctl', 'stop', UNIT)
+        except Exception as exc:
+            raise InstallError('升级中止，无法确认服务已停止，未切换版本，请人工核对') from exc
+
+        backup = None
+        start_attempted = False
+        stage = '停机备份'
+        try:
+            auth_bytes = auth.read_bytes() if auth.exists() else None
             backup = self.snapshot(marker)
+            stage = '切换版本'
             self.switch(version)
-            next_marker = dict(marker, version=version, binary_sha256=manifest['files']['bin/market-watch'])
-            self.run('systemctl', 'start', UNIT)
-            self.health(next_marker)
-            require(config.read_bytes() == old_config, '升级意外修改config')
-            require((old_auth.read_bytes() if old_auth.exists() else None) == auth_bytes, '升级期间认证变化；回滚以保留原认证')
+            # The marker identifies the selected binary even if its startup fails.
+            stage = '写入安装标记'
             self.write_marker(next_marker)
-        except Exception:
-            # Only roll code back. A candidate may already have delivered an
-            # outbox job: restoring its pending snapshot would send it twice.
-            # Keep all live DB/WAL/application files; backups are manual evidence.
-            try:
-                self.run('systemctl', 'stop', UNIT)
-                old_binary = self.p(BASE + '/releases/' + marker['version'] + '/bin/market-watch')
-                require(digest(old_binary) == marker['binary_sha256'], '旧版本二进制hash不符')
-                self.switch(marker['version'])
-                if not config.exists() or config.read_bytes() != old_config:
-                    atomic_write(config, old_config, 0o640)
-                    self.run('chown', 'root:marketwatch', config)
-                if auth_captured:
-                    if auth_bytes is None:
-                        old_auth.unlink(missing_ok=True)
-                    elif not old_auth.exists() or old_auth.read_bytes() != auth_bytes:
-                        atomic_write(old_auth, auth_bytes, 0o600)
-                        self.run('chown', 'marketwatch:marketwatch', old_auth)
-                atomic_write(self.p(ETC + '/install.json'), old_marker)
-                self.run('systemctl', 'start', UNIT)
-                self.health(marker)
-            except Exception as recovery_error:
-                # An old binary may not understand the candidate's new schema.
-                # Never leave that service running or silently rewind its data.
+            stage = '启动新版本'
+            start_attempted = True
+            self.run('systemctl', 'start', UNIT)
+            stage = '健康检查'
+            self.health(next_marker)
+            stage = '核对配置和认证文件'
+            require(not config.is_symlink() and config.read_bytes() == old_config, '升级期间配置发生变化')
+            require(not auth.is_symlink() and (auth.read_bytes() if auth.exists() else None) == auth_bytes,
+                    '升级期间认证发生变化')
+        except (Exception, KeyboardInterrupt) as exc:
+            # A candidate may have sent notifications. Never rewind live files
+            # or run a different binary against data it may already have changed.
+            if start_attempted:
                 try:
                     self.run('systemctl', 'stop', UNIT)
                 except Exception as stop_error:
-                    raise InstallError(f'升级/旧版本恢复失败且无法确认服务已停止；须人工停止并人工恢复。未恢复数据库；备份仅供核对：{backup}') from stop_error
-                raise InstallError(f'升级失败，旧版本无法就绪；服务已停止，保留当前数据/outbox，须人工恢复。禁止盲目恢复旧数据库重放通知；备份仅供核对：{backup}') from recovery_error
-            raise
+                    raise InstallError(f'升级失败（{stage}），无法确认服务已停止，请立即人工停止并核对') from stop_error
+            note = f'停机备份仅供核对：{backup}' if backup else '未完成停机备份'
+            raise InstallError(f'升级失败（{stage}），服务已停止，请人工核对当前版本和数据。{note}') from exc
         print(f'已升级至 {version}；端口/认证/config保留，完整停机备份：{backup}')
         return next_marker
 

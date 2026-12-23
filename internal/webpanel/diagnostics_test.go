@@ -18,7 +18,7 @@ func TestDiagnosticsAuthenticatedReadOnlyRoute(t *testing.T) {
 		if cfg.Database != "current-active.db" || cfg.DryRun {
 			t.Error("diagnostics used startup configuration")
 		}
-		return diagnostics.Snapshot{Version: "v0.8.11", Telegram: diagnostics.Telegram{Storage: diagnostics.Storage{Error: "unavailable"}}, Webhook: diagnostics.Storage{Error: "unavailable"}}
+		return diagnostics.Snapshot{Version: "v0.8.11", Telegram: diagnostics.Storage{Error: "unavailable"}, Webhook: diagnostics.Storage{Error: "unavailable"}}
 	}
 	p.mu.Lock()
 	p.cfg.Database = "current-active.db"

@@ -36,7 +36,7 @@ func TestStockCLIOnceRunsStreamAndPersistsObservation(t *testing.T) {
 	defer srv.Close()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
-	raw := "equity_source: binance_stocks\nrequest_timeout: 300ms\nbinance:\n  stocks_ws_url: ws" + strings.TrimPrefix(srv.URL, "http") + "\nmarkets:\n  alpaca:\n    symbols: [QQQ]\n    strategies: []\nalerts: []\n"
+	raw := "equity_source: binance_stocks\nrequest_timeout: 300ms\nbinance:\n  stocks_ws_url: ws" + strings.TrimPrefix(srv.URL, "http") + "\nmarkets:\n  alpaca:\n    symbols: [QQQ]\nalerts: []\n"
 	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
 		t.Fatal(err)
 	}

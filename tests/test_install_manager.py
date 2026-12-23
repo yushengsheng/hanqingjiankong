@@ -122,6 +122,43 @@ class InstallerSafetyTests(unittest.TestCase):
                     m.extract_release(archive, target, 'v0.9.0', 'amd64')
                 self.assertFalse(target.exists())
 
+    def test_streamed_members_verified_before_publication(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source, archive, target = root / 'input', root / 'asset.tgz', root / 'candidate'
+            manifest = candidate_at(source, 'v0.9.0')
+            binary = source / 'bin/market-watch'
+            binary.chmod(0o600)
+            binary.write_bytes(bytes(1024 * 1024 + 3))
+
+            def pack():
+                with tarfile.open(archive, 'w:gz', format=tarfile.USTAR_FORMAT) as tar:
+                    for name in sorted(m.PAYLOAD | {m.MANIFEST}):
+                        tar.add(source / name, arcname=name)
+
+            pack()
+            with self.assertRaisesRegex(m.InstallError, 'hash'):
+                m.extract_release(archive, target, 'v0.9.0', 'amd64')
+            self.assertEqual(set(root.iterdir()), {source, archive})
+
+            manifest['files']['bin/market-watch'] = m.digest(binary)
+            (source / m.MANIFEST).write_text(json.dumps(manifest))
+            pack()
+            read = m.gzip.GzipFile.read
+
+            def bounded_read(stream, size=-1):
+                self.assertGreaterEqual(size, 0)
+                self.assertLessEqual(size, 256 * 1024)
+                return read(stream, size)
+
+            with patch.object(m.gzip.GzipFile, 'read', bounded_read):
+                self.assertEqual(m.extract_release(archive, target, 'v0.9.0', 'amd64'), manifest)
+            for name in m.PAYLOAD | {m.MANIFEST}:
+                self.assertEqual(m.digest(target / name), m.digest(source / name))
+                self.assertEqual((target / name).stat().st_mode & 0o777, 0o555 if name == 'bin/market-watch' else 0o444)
+            with self.assertRaises(m.InstallError):
+                m.extract_release(archive, target, 'v0.9.0', 'amd64')
+
     def test_unknown_or_symlink_marker_refused(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -239,6 +276,42 @@ class InstallerLifecycleTests(unittest.TestCase):
         stop = self.runner.calls.index(['systemctl', 'stop', m.UNIT])
         check = next(i for i, call in enumerate(self.runner.calls) if '--check' in call)
         self.assertLess(check, stop)
+        self.assertNotIn('--state-file', self.runner.calls[check])
+
+    def test_upgrade_checks_panel_state_before_stop_and_allows_retry(self):
+        version = self.runner.version = 'v0.10.0'
+        candidate = self.root / 'new'
+        manifest = candidate_at(candidate, version)
+        state = self.manager.p(m.VAR + '/data/panel-state.json')
+        state.write_bytes(b'fixture state')
+        self.runner.fail_check = True
+        with self.assertRaises(m.InstallError):
+            self.manager.upgrade(candidate, version, manifest)
+        self.assertFalse(self.manager.p(m.BASE + '/releases/' + version).exists())
+        self.assertFalse(any(call[0] == 'systemctl' for call in self.runner.calls))
+        self.assertEqual(self.manager.read_marker(), self.marker)
+        self.assertEqual(self.manager.p(m.BASE + '/current').readlink(), Path('releases/v0.9.0'))
+        self.assertEqual(state.read_bytes(), b'fixture state')
+
+        # The same check is required when the panel has not saved any state.
+        state.unlink()
+        self.runner.fail_check = False
+        self.manager.upgrade(candidate, version, manifest)
+        stop = self.runner.calls.index(['systemctl', 'stop', m.UNIT])
+        checks = [call for call in self.runner.calls[:stop] if '--check' in call]
+        self.assertEqual(len(checks), 2)
+        for call in checks:
+            self.assertEqual(call[-5:], ['--config', str(self.config), '--check', '--state-file', str(state)])
+
+    def test_upgrade_preserves_existing_candidate_directory(self):
+        existing = self.manager.p(m.BASE + '/releases/v0.9.1')
+        candidate_at(existing, 'v0.9.1')
+        binary = existing / 'bin/market-watch'
+        before = binary.read_bytes()
+        with self.assertRaisesRegex(m.InstallError, '版本目录已存在'):
+            self.manager.upgrade(self.candidate, 'v0.9.1', self.manifest)
+        self.assertEqual(binary.read_bytes(), before)
+        self.assertEqual(self.runner.calls, [])
 
     def test_candidate_failure_never_stops_existing_service(self):
         self.runner.fail_check = True
@@ -246,6 +319,7 @@ class InstallerLifecycleTests(unittest.TestCase):
             self.manager.upgrade(self.candidate, 'v0.9.1', self.manifest)
         self.assertFalse(any(call[:2] == ['systemctl', 'stop'] for call in self.runner.calls))
         self.assertEqual(self.manager.p(m.BASE + '/current').readlink(), Path('releases/v0.9.0'))
+        self.assertFalse(self.manager.p(m.BASE + '/releases/v0.9.1').exists())
 
     def test_checksum_failure_never_stops_existing_service(self):
         self.manifest['files']['bin/market-watch'] = '0' * 64
@@ -253,8 +327,16 @@ class InstallerLifecycleTests(unittest.TestCase):
             self.manager.upgrade(self.candidate, 'v0.9.1', self.manifest)
         self.assertEqual(self.runner.calls, [])
 
-    def test_health_failure_rollback_keeps_candidate_data_but_preserves_auth_config_marker(self):
-        before = self.manager.p(m.ETC + '/install.json').read_bytes()
+    def assert_failed_candidate_stopped(self, version='v0.9.1'):
+        self.assertEqual(self.manager.p(m.BASE + '/current').readlink(), Path('releases') / version)
+        marker = self.manager.read_marker()
+        self.assertEqual(marker['version'], version)
+        self.manager.verify_layout(marker)
+        self.assertEqual(self.runner.calls[-1], ['systemctl', 'stop', m.UNIT])
+        self.assertEqual([call[1] for call in self.runner.calls if call[0] == 'systemctl'
+                          and call[1] in ('start', 'restart', 'stop')][-3:], ['stop', 'start', 'stop'])
+
+    def test_health_failure_stops_candidate_and_keeps_live_files(self):
         config, auth = self.config.read_bytes(), self.auth.read_bytes()
         other = self.manager.p(m.VAR + '/data/candidate-progress.tmp')
         self.runner.fail_health = 1
@@ -270,11 +352,10 @@ class InstallerLifecycleTests(unittest.TestCase):
         self.assertEqual(self.database.read_bytes(), b'candidate migrated db')
         self.assertEqual(self.manager.p(m.VAR + '/data/market-watch.db-wal').read_bytes(), b'candidate wal bytes')
         self.assertEqual(other.read_bytes(), b'candidate progress must survive')
-        self.assertEqual(self.auth.read_bytes(), auth)
-        self.assertEqual(self.config.read_bytes(), config)
-        self.assertEqual(self.manager.p(m.ETC + '/install.json').read_bytes(), before)
-        self.assertEqual(self.manager.p(m.BASE + '/current').readlink(), Path('releases/v0.9.0'))
-        self.assertEqual(self.runner.calls[-1][0], 'installer-health')
+        self.assertEqual(self.auth.read_bytes(), b'candidate changed auth')
+        self.assertEqual(self.config.read_bytes(), b'candidate changed config')
+        self.assert_failed_candidate_stopped()
+        self.assertEqual(self.runner.calls.count(['systemctl', 'start', m.UNIT]), 1)
         backups = list(self.manager.p('/var/backups/market-watch').iterdir())
         self.assertEqual(len(backups), 1)
         self.assertEqual((backups[0] / 'var-lib/data/market-watch.db').read_bytes(), b'original sqlite bytes')
@@ -306,26 +387,67 @@ class InstallerLifecycleTests(unittest.TestCase):
             # Same eligibility predicate as Store.Due, with a fixed clock.
             self.assertEqual(db.execute("SELECT id FROM outbox WHERE status='pending' AND next_at<=? AND expires>?",
                                         (1000, 1000)).fetchall(), [])
-        self.assertEqual(self.manager.p(m.BASE + '/current').readlink(), Path('releases/v0.9.0'))
+        self.assert_failed_candidate_stopped()
         backups = list(self.manager.p('/var/backups/market-watch').iterdir())
         self.assertEqual(len(backups), 1)
         with closing(sqlite3.connect(backups[0] / 'var-lib/data/market-watch.db')) as db:
             self.assertEqual(db.execute('SELECT status,attempts FROM outbox').fetchall(), [('pending', 0)])
 
-    def test_old_schema_incompatible_after_rollback_stops_for_manual_recovery(self):
-        self.runner.fail_health = 2
-        self.runner.mutate_on_start = lambda: self.database.write_bytes(b'candidate schema not readable by old version')
-        with self.assertRaisesRegex(m.InstallError, '人工恢复'):
+    def test_start_failure_stops_candidate_without_starting_another_version(self):
+        def fail_start():
+            raise m.InstallError('injected start failure')
+        self.runner.mutate_on_start = fail_start
+        with self.assertRaisesRegex(m.InstallError, '启动新版本.*服务已停止'):
             self.manager.upgrade(self.candidate, 'v0.9.1', self.manifest)
-        self.assertEqual(self.runner.calls[-1], ['systemctl', 'stop', m.UNIT])
-        self.assertEqual(self.database.read_bytes(), b'candidate schema not readable by old version')
+        self.assert_failed_candidate_stopped()
+        self.assertEqual(self.runner.calls.count(['systemctl', 'start', m.UNIT]), 1)
+
+    def test_failed_stop_after_health_error_requires_manual_intervention(self):
+        self.runner.fail_health = 1
+        def fail_final_stop(args):
+            if args == ['systemctl', 'stop', m.UNIT] and args in self.runner.calls:
+                raise m.InstallError('injected stop failure')
+            return self.runner(args)
+        self.manager.runner = fail_final_stop
+        with self.assertRaisesRegex(m.InstallError, '无法确认服务已停止'):
+            self.manager.upgrade(self.candidate, 'v0.9.1', self.manifest)
+        self.assertEqual(self.runner.calls.count(['systemctl', 'start', m.UNIT]), 1)
+        self.assertEqual(self.manager.read_marker()['version'], 'v0.9.1')
+
+    def test_initial_stop_failure_prevents_backup_switch_and_start(self):
+        def fail_stop(args):
+            if args == ['systemctl', 'stop', m.UNIT]:
+                raise m.InstallError('injected stop failure')
+            return self.runner(args)
+        self.manager.runner = fail_stop
+        with patch.object(self.manager, 'snapshot') as snapshot:
+            with self.assertRaisesRegex(m.InstallError, '无法确认服务已停止.*未切换版本'):
+                self.manager.upgrade(self.candidate, 'v0.9.1', self.manifest)
+            snapshot.assert_not_called()
+        self.manager.verify_layout(self.marker)
+        self.assertEqual(self.manager.read_marker(), self.marker)
+        self.assertNotIn(['systemctl', 'start', m.UNIT], self.runner.calls)
+
+    def test_failed_switch_never_starts_service(self):
+        with patch.object(self.manager, 'switch', side_effect=OSError('switch failed')):
+            with self.assertRaisesRegex(m.InstallError, '切换版本.*服务已停止'):
+                self.manager.upgrade(self.candidate, 'v0.9.1', self.manifest)
         self.assertEqual(self.manager.p(m.BASE + '/current').readlink(), Path('releases/v0.9.0'))
         self.assertEqual(self.manager.read_marker(), self.marker)
+        self.assertNotIn(['systemctl', 'start', m.UNIT], self.runner.calls)
+
+    def test_marker_failure_after_switch_keeps_service_stopped(self):
+        with patch.object(self.manager, 'write_marker', side_effect=OSError('read-only')):
+            with self.assertRaisesRegex(m.InstallError, '安装标记.*服务已停止'):
+                self.manager.upgrade(self.candidate, 'v0.9.1', self.manifest)
+        self.assertEqual(self.manager.p(m.BASE + '/current').readlink(), Path('releases/v0.9.1'))
+        self.assertNotIn(['systemctl', 'start', m.UNIT], self.runner.calls)
+        with self.assertRaises(m.InstallError):
+            self.manager.verify_layout(self.manager.read_marker())
 
     def test_upgrade_rejects_auth_or_config_reset_even_when_candidate_is_healthy(self):
         for target in (self.auth, self.config):
             with self.subTest(target=target.name):
-                original = target.read_bytes()
                 # Use a fresh candidate version for each attempt; failed releases
                 # are deliberately retained and may not be overwritten.
                 if target == self.config:
@@ -338,8 +460,8 @@ class InstallerLifecycleTests(unittest.TestCase):
                 self.runner.mutate_on_start = lambda: target.write_bytes(b'candidate reset')
                 with self.assertRaises(m.InstallError):
                     self.manager.upgrade(candidate, version, manifest)
-                self.assertEqual(target.read_bytes(), original)
-                self.assertEqual(self.manager.read_marker(), self.marker)
+                self.assertEqual(target.read_bytes(), b'candidate reset')
+                self.assert_failed_candidate_stopped(version)
                 self.assertFalse(any('--init-setup' in call for call in self.runner.calls))
 
     def test_uninstall_keeps_data_config_and_unrelated_service(self):
@@ -456,12 +578,13 @@ class InstallerLifecycleTests(unittest.TestCase):
         self.assertEqual(install[-1], 'python3-venv')
         self.assertNotIn('nginx', install)
 
-    def test_backup_failure_restarts_old_target_without_changing_current(self):
+    def test_backup_failure_leaves_target_stopped_without_changing_current(self):
         with patch.object(self.manager, 'snapshot', side_effect=OSError('disk full')):
-            with self.assertRaises(OSError):
+            with self.assertRaisesRegex(m.InstallError, '停机备份.*服务已停止'):
                 self.manager.upgrade(self.candidate, 'v0.9.1', self.manifest)
         self.assertEqual(self.manager.p(m.BASE + '/current').readlink(), Path('releases/v0.9.0'))
-        self.assertEqual(self.runner.calls[-1][0], 'installer-health')
+        self.assertEqual(self.runner.calls[-1], ['systemctl', 'stop', m.UNIT])
+        self.assertNotIn(['systemctl', 'start', m.UNIT], self.runner.calls)
         self.assertEqual(self.database.read_bytes(), b'original sqlite bytes')
 
     def test_symlink_proxy_refused_without_stopping(self):

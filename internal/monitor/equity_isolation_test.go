@@ -10,7 +10,7 @@ import (
 )
 
 // Existing storage semantics must segregate both anchors and cooldown/rearm
-// state by actual feed, despite the retained legacy market key.
+// state by actual feed, despite the shared market key.
 func TestEquitySourceDoesNotReuseOtherFeedHistoryOrState(t *testing.T) {
 	ctx := context.Background()
 	db, err := store.Open(filepath.Join(t.TempDir(), "feeds.db"))
@@ -20,10 +20,11 @@ func TestEquitySourceDoesNotReuseOtherFeedHistoryOrState(t *testing.T) {
 	defer db.Close()
 	now := time.Now().UTC()
 	rule := model.Rule{ID: "same", Market: "alpaca", Symbol: "QQQ", Window: time.Hour, Threshold: 5, Direction: "up", Cooldown: 24 * time.Hour, ResetRatio: .8, AnchorTolerance: time.Minute, MaxPriceAge: time.Minute}
-	for _, name := range []string{"iex", "sip", "spot"} {
+	for _, name := range []string{"binance-stock-midpoint", "spot"} {
 		q := model.Quote{Market: "alpaca", Symbol: "QQQ", Feed: name, Price: 110, Time: now}
+		q.Bid, q.Ask = 109.99, 110.01
 		a := q
-		a.Price = 100
+		a.Price, a.Bid, a.Ask = 100, 99.99, 100.01
 		a.Time = now.Add(-time.Hour)
 		if err := db.PutQuotes(ctx, []model.Quote{a}); err != nil {
 			t.Fatal(err)

@@ -2,9 +2,10 @@ package app
 
 import (
 	"context"
-	"crypto/tls"
+	"crypto/rand"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
@@ -12,61 +13,43 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"marketwatch/internal/config"
+	"marketwatch/internal/webpanel"
 )
 
-func TestWebProvisionHasHashedAuthAndIPCertificate(t *testing.T) {
-	dir := t.TempDir()
-	auth := filepath.Join(dir, "auth.json")
-	cert := filepath.Join(dir, "cert.pem")
-	key := filepath.Join(dir, "key.pem")
-	creds := filepath.Join(dir, "login.txt")
-	if err := ProvisionWeb(auth, cert, key, creds, "45.255.133.86"); err != nil {
-		t.Fatal(err)
+type webLogLines chan string
+
+func (c webLogLines) Write(p []byte) (int, error) {
+	select {
+	case c <- string(p):
+	default:
 	}
-	a, err := os.ReadFile(auth)
+	return len(p), nil
+}
+
+func writeTestTLS(t *testing.T, certPath, keyPath string) {
+	t.Helper()
+	server := httptest.NewTLSServer(http.NotFoundHandler())
+	cert := server.TLS.Certificates[0]
+	server.Close()
+	key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := os.ReadFile(creds)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var login map[string]string
-	if err = json.Unmarshal(b, &login); err != nil {
-		t.Fatal(err)
-	}
-	if login["password"] == "" || bytesContains(a, []byte(login["password"])) {
-		t.Fatal("password stored unprotected in auth")
-	}
-	for _, path := range []string{auth, key, creds} {
-		st, err := os.Stat(path)
-		if err != nil || st.Mode().Perm() != 0600 {
-			t.Fatalf("unsafe permissions %s", path)
+	for path, block := range map[string]*pem.Block{
+		certPath: {Type: "CERTIFICATE", Bytes: cert.Certificate[0]},
+		keyPath:  {Type: "PRIVATE KEY", Bytes: key},
+	} {
+		if err := os.WriteFile(path, pem.EncodeToMemory(block), 0600); err != nil {
+			t.Fatal(err)
 		}
 	}
-	pair, err := tls.LoadX509KeyPair(cert, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	parsed, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = parsed.VerifyHostname("45.255.133.86"); err != nil {
-		t.Fatal(err)
-	}
-	if err = ProvisionWeb(auth, cert, key, creds, "45.255.133.86"); err == nil {
-		t.Fatal("must not silently reset existing credentials")
-	}
 }
-func bytesContains(a, b []byte) bool { return strings.Contains(string(a), string(b)) }
 
 // A blocked output writer is a real runtime worker that ignores cancellation.
 // Releasing it is mandatory even on assertion failure so the repro leaks no workers.
@@ -87,6 +70,22 @@ func (w *gatedOutput) Release() { w.unblock.Do(func() { close(w.release) }) }
 type webLifecycleFixture struct {
 	cfg                                        config.Config
 	configPath, statePath, authPath, cert, key string
+	username, password                         string
+}
+
+// Seed a same-day cache so tests of the real server never need a public feed.
+func seedOfferCache(t *testing.T, state string) {
+	t.Helper()
+	now := time.Now().UTC()
+	item := map[string]string{"name": "Local offer fixture", "url": "https://example.org/offer", "price": "Free", "cat": "AI 编程"}
+	source := map[string]any{"Success": now, "OK": true, "Items": []map[string]string{item}}
+	data, err := json.Marshal(map[string]any{"Checked": now, "Results": map[string]any{"生活404": source}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(state+".black-friday.json", data, 0600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func lifecycleFixture(t *testing.T) webLifecycleFixture {
@@ -100,20 +99,31 @@ func lifecycleFixture(t *testing.T) webLifecycleFixture {
 		_ = json.NewEncoder(w).Encode([]any{})
 	}))
 	t.Cleanup(feed.Close)
-	cfg, err := config.Parse([]byte("poll_interval: 1h\nrequest_timeout: 1s\ndry_run: true\ndatabase: state.db\nrules:\n  - id: btc\n    market: binance\n    symbol: BTCUSDT\n    window: 1m\n    direction: both\n    threshold_percent: 5\n"))
+	cfg, err := config.Parse([]byte("poll_interval: 1h\nrequest_timeout: 1s\ndry_run: true\ndatabase: state.db\n" + cliAlert))
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.Binance.BaseURL = feed.URL
 	f := webLifecycleFixture{cfg: cfg, configPath: filepath.Join(dir, "config.yaml"), statePath: filepath.Join(dir, "panel.json"), authPath: filepath.Join(dir, "auth.json"), cert: filepath.Join(dir, "cert.pem"), key: filepath.Join(dir, "key.pem")}
-	if err := ProvisionWeb(f.authPath, f.cert, f.key, filepath.Join(dir, "login.json"), "127.0.0.1"); err != nil {
+	f.username, f.password = rand.Text(), rand.Text()
+	auth, err := webpanel.MakeAuth(f.username, f.password)
+	if err != nil {
 		t.Fatal(err)
 	}
+	data, err := json.Marshal(auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.authPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	seedOfferCache(t, f.statePath)
+	writeTestTLS(t, f.cert, f.key)
 	return f
 }
 
 func (f webLifecycleFixture) run(ctx context.Context, out io.Writer) int {
-	return serveWeb(ctx, f.cfg, nil, f.configPath, f.statePath, f.authPath, f.cert, f.key, "127.0.0.1:0", out, io.Discard)
+	return serveWeb(ctx, f.cfg, nil, f.configPath, f.statePath, f.authPath, f.cert, f.key, "127.0.0.1:0", out, io.Discard, false, f.authPath+".setup")
 }
 
 func (f webLifecycleFixture) lockPath() string {
@@ -189,7 +199,7 @@ func TestWebInitializationFailureReleasesDatabaseLock(t *testing.T) {
 				t.Cleanup(func() { _ = occupied.Close() })
 				listen = occupied.Addr().String()
 			}
-			if code := serveWeb(context.Background(), f.cfg, nil, f.configPath, f.statePath, f.authPath, f.cert, f.key, listen, io.Discard, io.Discard); code != 1 {
+			if code := serveWeb(context.Background(), f.cfg, nil, f.configPath, f.statePath, f.authPath, f.cert, f.key, listen, io.Discard, io.Discard, false, f.authPath+".setup"); code != 1 {
 				t.Fatalf("initialization failure code %d", code)
 			}
 			if !databaseLockAvailable(f.lockPath()) {

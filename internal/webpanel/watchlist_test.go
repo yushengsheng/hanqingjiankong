@@ -14,9 +14,7 @@ func TestWatchlistAtomicMergePreservesSettingsAndSecrets(t *testing.T) {
 	p, _ := setupPanel(t)
 	cookie, csrf := login(t, p)
 	doc := p.publicSettings()
-	doc.WebhookURL = "https://example.invalid/PRIVATE"
-	doc.AlpacaKey = "key"
-	doc.AlpacaSecret = "secret"
+	p.secrets[p.cfg.Endpoints[0].URLEnv] = "https://example.invalid/PRIVATE"
 	if w := request(p, "POST", "/api/settings", string(mustJSON(doc)), cookie, csrf); w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
@@ -32,7 +30,7 @@ func TestWatchlistAtomicMergePreservesSettingsAndSecrets(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &after); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(after.Markets.Binance, before.Markets.Binance) || !reflect.DeepEqual(after.Markets.Alpaca.Strategies, before.Markets.Alpaca.Strategies) || after.PollInterval != before.PollInterval || after.DryRun != before.DryRun || !reflect.DeepEqual(p.secrets, secrets) || !reflect.DeepEqual(after.Markets.Alpaca.Symbols, []string{"QQQ", "AAPL"}) {
+	if !reflect.DeepEqual(after.Markets.Binance, before.Markets.Binance) || after.PollInterval != before.PollInterval || after.DryRun != before.DryRun || !reflect.DeepEqual(p.secrets, secrets) || !reflect.DeepEqual(after.Markets.Alpaca.Symbols, []string{"QQQ", "AAPL"}) {
 		t.Fatalf("watchlist changed unrelated settings: %+v", after)
 	}
 	cfg, restored, err := LoadManaged(p.opt.StatePath, p.cfg)
@@ -80,22 +78,5 @@ func TestWatchlistValidationConflictAndSecurity(t *testing.T) {
 	p.opt.Apply = func(config.Config, map[string]string, func() error) error { return errors.New("failed") }
 	if w := request(p, "POST", "/api/watchlist", good, cookie, csrf); w.Code != 400 || p.revision != rev {
 		t.Fatal("failed apply changed config")
-	}
-}
-
-func TestSettingsObservationOnlyNeedsNoWebhookOrAlpacaAndRejectsPartialDraft(t *testing.T) {
-	p, _ := setupPanel(t)
-	cookie, csrf := login(t, p)
-	doc := p.publicSettings()
-	doc.DryRun = false
-	doc.Markets.Binance.Strategies = []StrategyForm{}
-	doc.Markets.Alpaca = MarketForm{Symbols: []string{"QQQ"}, Strategies: []StrategyForm{}}
-	if w := request(p, "POST", "/api/settings", string(mustJSON(doc)), cookie, csrf); w.Code != 200 {
-		t.Fatalf("observation only rejected: %d %s", w.Code, w.Body.String())
-	}
-	doc = p.publicSettings()
-	doc.AlpacaKey = "partial-key"
-	if w := request(p, "POST", "/api/settings", string(mustJSON(doc)), cookie, csrf); w.Code != 400 {
-		t.Fatalf("unpaired credential draft accepted: %d", w.Code)
 	}
 }

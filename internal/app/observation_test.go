@@ -8,15 +8,16 @@ import (
 	"testing"
 )
 
-func TestCheckAlpacaWithoutCredentialsDoesNotBlock(t *testing.T) {
-	t.Setenv("ALPACA_API_KEY", "")
-	t.Setenv("ALPACA_SECRET_KEY", "")
-	path := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(path, []byte("rules:\n - id: stock\n   market: alpaca\n   symbol: QQQ\n   window: 1h\n   threshold_percent: 5\n   direction: both\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	var out, errs bytes.Buffer
-	if code := Run(context.Background(), []string{"--config", path, "--check"}, &out, &errs); code != 0 {
-		t.Fatalf("credential-free precheck blocked: %d %s", code, errs.String())
+func TestCheckStockObservationWithoutTargets(t *testing.T) {
+	for _, source := range []string{"binance_stocks", "binance_futures"} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		cfg := "dry_run: false\nequity_source: " + source + "\nmarkets:\n  alpaca:\n    symbols: [QQQ]\n"
+		if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, errs bytes.Buffer
+		if code := Run(context.Background(), []string{"--config", path, "--check"}, &out, &errs); code != 0 {
+			t.Fatalf("stock observation check failed for %s: %d", source, code)
+		}
 	}
 }

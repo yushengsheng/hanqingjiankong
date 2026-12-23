@@ -47,15 +47,15 @@ func TestStockPersistentWindowsAndLocalNotification(t *testing.T) {
 		w.WriteHeader(204)
 	}))
 	defer receiver.Close()
-	cfg, err := config.Parse([]byte("equity_source: binance_stocks\ndry_run: false\nwebhook:\n  allow_http: true\nmarkets:\n  alpaca:\n    symbols: [QQQ]\n    strategies: []\nendpoints: [{id: desk, name: Desk, url_env: DESK_URL, headers_env: DESK_HEADERS}]\nalerts:\n  - market: alpaca\n    symbol: QQQ\n    strategies:\n      - {id: hour, window: 1h, threshold_percent: 5, direction: up, webhook_id: desk}\n      - {id: day, window: 1d, threshold_percent: 5, direction: up, webhook_id: desk}\n      - {id: week, window: 7d, threshold_percent: 5, direction: up, webhook_id: desk}\n"))
+	cfg, err := config.Parse([]byte("equity_source: binance_stocks\ndry_run: false\nwebhook:\n  allow_http: true\nmarkets:\n  alpaca:\n    symbols: [QQQ]\nendpoints: [{id: desk, name: Desk, url_env: DESK_URL, headers_env: DESK_HEADERS}]\nalerts:\n  - market: alpaca\n    symbol: QQQ\n    strategies:\n      - {id: hour, window: 1h, threshold_percent: 5, direction: up, webhook_id: desk}\n      - {id: day, window: 1d, threshold_percent: 5, direction: up, webhook_id: desk}\n      - {id: week, window: 7d, threshold_percent: 5, direction: up, webhook_id: desk}\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.Binance.StocksWSURL = "ws" + strings.TrimPrefix(feed.URL, "http")
-	alerts, observations := BuildFeeds(cfg, &http.Client{}, func(string) string { t.Error("stock feed requested credentials"); return "" })
+	feeds := BuildFeeds(cfg, &http.Client{})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- RunnableFeeds(alerts, observations)[0].Run(ctx) }()
+	go func() { done <- RunnableFeeds(feeds)[0].Run(ctx) }()
 	defer func() { cancel(); <-done }()
 	sender, err := PrepareNamedSender(cfg, func(name string) string {
 		if name == "DESK_URL" {
@@ -87,7 +87,7 @@ func TestStockPersistentWindowsAndLocalNotification(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	m, err := monitor.New(monitor.Options{Store: db, Rules: cfg.Rules, Feeds: alerts, Watchlist: ConfigWatchlist(cfg), ObservationFeeds: observations, Sender: sender, TTL: time.Minute, HistoryRetention: cfg.HistoryRetention, RequestTimeout: time.Second, RetryInterval: time.Second, MaxAttempts: 1})
+	m, err := monitor.New(monitor.Options{Store: db, Rules: cfg.Rules, Feeds: feeds, Watchlist: ConfigWatchlist(cfg), Sender: sender, TTL: time.Minute, HistoryRetention: cfg.HistoryRetention, RequestTimeout: time.Second, RetryInterval: time.Second, MaxAttempts: 1})
 	if err != nil {
 		t.Fatal(err)
 	}

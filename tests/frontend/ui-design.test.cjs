@@ -10,35 +10,36 @@ function documentForTest() {
   dom.window.document.querySelector('#configuration-slot').append(dom.window.document.querySelector('#configuration-template').content.cloneNode(true));
   return dom;
 }
-test('unified monitor keeps notification and threshold editors collapsed behind accessible settings buttons', () => {
+test('the workspace menu links every destination to one accessible page', () => {
   const dom = documentForTest(), d = dom.window.document;
   try {
-    const details = d.querySelector('#extreme-threshold-details');
-    assert.ok(details.hidden, 'threshold configuration needs progressive disclosure');
-    assert.equal(details.querySelectorAll('.extreme-thresholds-grid input').length, 4);
-    for (const [toggle, editor] of [['extreme-notifications-toggle', 'extreme-notifications-editor'], ['extreme-threshold-toggle', 'extreme-threshold-details']]) {
-      const button = d.getElementById(toggle);
-      assert.equal(button.tagName, 'BUTTON');
-      assert.equal(button.getAttribute('aria-expanded'), 'false');
-      assert.equal(button.getAttribute('aria-controls'), editor);
-      assert.equal(d.getElementById(editor).hidden, true);
+    const top = [...d.querySelectorAll('nav.section-nav button:is([data-tab], [data-section])')];
+    assert.deepEqual(top.map(button => button.id), ['tab-monitor', 'nav-alerts', 'nav-settings', 'tab-black-friday']);
+    assert.equal(d.querySelector('#add-nav-link').getAttribute('aria-controls'), 'links-panel');
+    const deals = d.querySelector('#nav-settings + hr + #tab-black-friday');
+    assert.equal(deals.textContent.trim(), '黑色星期五');
+    const news = deals.nextElementSibling;
+    assert.equal(news.textContent.trim(), '方程式新闻');
+    assert.equal(news.href, 'https://eqn.news/');
+    assert.equal(news.target, '');
+    const alerts = [...d.querySelectorAll('#alert-tabs button:not([hidden])')];
+    const settings = [...d.querySelectorAll('#settings-tabs button:not([hidden])')];
+    assert.deepEqual(alerts.map(button => button.dataset.tab), ['alerts', 'history']);
+    assert.deepEqual(settings.map(button => button.dataset.tab), ['connections', 'runtime', 'links', 'status']);
+    const destinations = [...top, ...alerts, ...settings];
+    assert.equal(new Set(destinations.map(button => button.getAttribute('aria-controls'))).size, destinations.length);
+    for (const button of destinations) {
+      assert.equal(button.id, button.dataset.tab ? 'tab-' + button.dataset.tab : 'nav-' + button.dataset.section);
+      assert.ok(button.textContent.trim());
+      const panel = d.getElementById(button.getAttribute('aria-controls'));
+      assert.ok(panel, 'menu entry must control a page: ' + button.id);
     }
-    for (const id of ['extreme-status-badge', 'extreme-threshold-summary', 'reload-extreme-btn']) {
-      assert.equal(d.getElementById(id).closest('#extreme-notifications-editor, #extreme-threshold-details'), null, id + ' remains available when collapsed');
-    }
-    const rankings = d.querySelector('#extreme-rankings-section');
-    assert.ok(rankings.compareDocumentPosition(d.querySelector('#extreme-config-section')) & 4, 'rankings must precede low-frequency configuration in reading order');
-    assert.equal(d.querySelector('.extreme-settings-link').getAttribute('href'), '#extreme-config-section');
-  } finally { dom.window.close(); }
-});
-test('unified monitor separates compact live health from detailed source diagnostics', () => {
-  const dom = documentForTest(), d = dom.window.document;
-  try {
-    const details = d.querySelector('#extreme-source-details');
-    assert.ok(details); assert.equal(details.open, false);
-    assert.ok(details.querySelector('#extreme-source-diagnostics'));
-    assert.equal(d.querySelector('#extreme-data-health').closest('details'), null, 'warnings cannot be hidden in diagnostics');
-    assert.equal(d.querySelector('#extreme-market-counts').closest('details'), null);
+    assert.ok(d.querySelector('#alerts-panel #tab-strategies'));
+    assert.ok(d.querySelector('#strategies-panel[role="dialog"] #close-template-manager'));
+    assert.ok(d.querySelector('#results-section #runtime-diagnostics > summary'));
+    const toggle = d.querySelector('#menu-toggle');
+    assert.ok(d.getElementById(toggle.getAttribute('aria-controls')));
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
     assert.equal(d.querySelectorAll('[style], [onclick]').length, 0);
   } finally { dom.window.close(); }
 });

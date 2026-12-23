@@ -1,8 +1,20 @@
-.PHONY: build test vet check clean frontend frontend-check frontend-build-tests frontend-test
+.PHONY: build test vet check clean frontend frontend-check frontend-build-tests frontend-test dev dev-build dev-stop dev-setup
 
 .DEFAULT_GOAL := build
 
 PYTHON ?= python3
+
+dev:
+	PYTHON="$(PYTHON)" bash scripts/dev.sh run
+
+dev-build:
+	PYTHON="$(PYTHON)" bash scripts/dev.sh build
+
+dev-stop:
+	PYTHON="$(PYTHON)" bash scripts/dev.sh stop
+
+dev-setup:
+	PYTHON="$(PYTHON)" bash scripts/dev.sh setup
 
 # Explicit regeneration; normal build/test must reject stale generated assets.
 frontend:

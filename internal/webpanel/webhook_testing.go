@@ -24,17 +24,7 @@ type webhookTestResult struct {
 	HTTPStatus int        `json:"http_status,omitempty"`
 }
 
-// webhookTestEndpoint selects a saved endpoint without ever falling back for modern configs.
 func (p *Panel) webhookTestEndpoint(id string) (config.Endpoint, bool) {
-	if p.cfg.Alerts == nil {
-		if id != "" && id != "default" {
-			return config.Endpoint{}, false
-		}
-		return config.Endpoint{ID: "default", URLEnv: p.cfg.Webhook.URLEnv, HeadersEnv: p.cfg.Webhook.HeadersEnv}, true
-	}
-	if id == "" {
-		return config.Endpoint{}, false
-	}
 	for _, e := range p.cfg.Endpoints {
 		if e.ID == id {
 			return e, true
@@ -44,11 +34,7 @@ func (p *Panel) webhookTestEndpoint(id string) (config.Endpoint, bool) {
 }
 
 // webhookStatus returns a detached snapshot while Panel.mu is held.
-func (p *Panel) webhookStatus(target ...string) map[string]any {
-	id := ""
-	if len(target) > 0 {
-		id = target[0]
-	}
+func (p *Panel) webhookStatus(id string) map[string]any {
 	endpoint, _ := p.webhookTestEndpoint(id)
 	var last *webhookTestResult
 	if p.lastWebhookTest != nil && p.lastWebhookTest.WebhookID == endpoint.ID {
@@ -66,23 +52,19 @@ func (p *Panel) webhookStatus(target ...string) map[string]any {
 		cooldown = int((left + time.Second - 1) / time.Second)
 	}
 	doc := map[string]any{"configured": endpoint.ID != "" && effective(p.secrets, endpoint.URLEnv) != "", "dry_run": p.cfg.DryRun, "revision": p.revision, "last_test": last, "cooldown_seconds": cooldown}
-	// Preserve the exact legacy status shape when no target was requested.
-	if p.cfg.Alerts != nil || len(target) > 0 && target[0] != "" {
-		doc["webhook_id"] = endpoint.ID
-	}
+	doc["webhook_id"] = endpoint.ID
 	return doc
 }
 
-// manualWebhookTest is entered with Panel.mu held and releases it on every path.
+// manualWebhookTest temporarily releases Panel.mu during network I/O.
 func (p *Panel) manualWebhookTest(w http.ResponseWriter, r *http.Request) {
-	defer p.mu.Unlock()
 	var body struct {
 		Revision  string `json:"revision"`
 		Confirm   bool   `json:"confirm"`
 		RequestID string `json:"request_id"`
 		WebhookID string `json:"webhook_id"`
 	}
-	if err := decodeAlertInput(w, r, &body); err != nil {
+	if err := decodeStrict(w, r, &body); err != nil {
 		reject(w, 400, err.Error())
 		return
 	}
@@ -95,10 +77,6 @@ func (p *Panel) manualWebhookTest(w http.ResponseWriter, r *http.Request) {
 	}) >= 0 {
 		reject(w, 400, "测试请求标识无效")
 		return
-	}
-	// Normalize only the legacy omitted target; never fall back in modern mode.
-	if p.cfg.Alerts == nil && body.WebhookID == "" {
-		body.WebhookID = "default"
 	}
 	if previous, ok := p.webhookTests[body.RequestID]; ok {
 		if previous.Revision != body.Revision || previous.WebhookID != body.WebhookID {
@@ -159,9 +137,11 @@ func (p *Panel) manualWebhookTest(w http.ResponseWriter, r *http.Request) {
 	p.webhookTestUntil = now.Add(time.Minute)
 	event := model.Event{WebhookID: endpoint.ID, ID: result.EventID, Test: true, Message: "人工测试：这是手动Webhook连接测试，不是真实价格告警；数值0表示不适用。", RuleID: "manual-webhook-test", Market: "test", Symbol: "TEST", Direction: "test", Window: "0s", CreatedAt: now, ExpiresAt: now.Add(2 * time.Minute)}
 	// All credentials and config are snapshotted before releasing the panel lock.
-	p.mu.Unlock()
-	err = sender.Send(r.Context(), event)
-	p.mu.Lock()
+	err = func() error {
+		p.mu.Unlock()
+		defer p.mu.Lock()
+		return sender.Send(r.Context(), event)
+	}()
 	finished := time.Now().UTC()
 	result.FinishedAt = &finished
 	result.Status = "accepted"

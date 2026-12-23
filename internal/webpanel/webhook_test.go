@@ -18,7 +18,7 @@ import (
 
 func manualStatus(t *testing.T, p *Panel, cookie *http.Cookie) map[string]any {
 	t.Helper()
-	w := request(p, "GET", "/api/webhook/status", "", cookie, "")
+	w := request(p, "GET", "/api/webhook/status?webhook_id=default", "", cookie, "")
 	if w.Code != 200 {
 		t.Fatalf("status: got %d: %s", w.Code, w.Body.String())
 	}
@@ -30,7 +30,7 @@ func manualStatus(t *testing.T, p *Panel, cookie *http.Cookie) map[string]any {
 }
 
 func manualBody(revision, id string) string {
-	return string(mustJSON(map[string]any{"revision": revision, "request_id": id, "confirm": true}))
+	return string(mustJSON(map[string]any{"revision": revision, "request_id": id, "confirm": true, "webhook_id": "default"}))
 }
 
 func TestManualWebhookRejectsUnsafeRequests(t *testing.T) {
@@ -39,7 +39,7 @@ func TestManualWebhookRejectsUnsafeRequests(t *testing.T) {
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(204) }))
 	defer receiver.Close()
 	p.cfg.Webhook.AllowHTTP = true
-	p.secrets[p.cfg.Webhook.URLEnv] = receiver.URL
+	p.secrets[p.cfg.Endpoints[0].URLEnv] = receiver.URL
 	cookie, csrf := login(t, p)
 	body := manualBody(p.revision, "validation-test")
 	for _, tc := range []struct {
@@ -84,7 +84,7 @@ func TestManualWebhookRejectsUnsafeRequests(t *testing.T) {
 			t.Fatalf("origin/HTTPS got %d want %d", w.Code, tc.want)
 		}
 	}
-	p.secrets[p.cfg.Webhook.URLEnv] = ""
+	p.secrets[p.cfg.Endpoints[0].URLEnv] = ""
 	if w := request(p, "POST", "/api/webhook/test", body, cookie, csrf); w.Code != 400 {
 		t.Fatalf("unconfigured=%d: %s", w.Code, w.Body.String())
 	}
@@ -113,8 +113,8 @@ func TestManualWebhookSendsSavedFixtureWithoutChangingState(t *testing.T) {
 	defer receiver.Close()
 	p.cfg.DryRun = true
 	p.cfg.Webhook.AllowHTTP = true
-	p.secrets[p.cfg.Webhook.URLEnv] = receiver.URL + "/PRIVATE?token=SECRET"
-	p.secrets[p.cfg.Webhook.HeadersEnv] = `{"Authorization":"Bearer FIXTURE-ONLY"}`
+	p.secrets[p.cfg.Endpoints[0].URLEnv] = receiver.URL + "/PRIVATE?token=SECRET"
+	p.secrets[p.cfg.Endpoints[0].HeadersEnv] = `{"Authorization":"Bearer FIXTURE-ONLY"}`
 	cookie, csrf := login(t, p)
 	// Create a saved baseline through the ordinary API, then prohibit Apply.
 	settings := request(p, "GET", "/api/settings", "", cookie, "")
@@ -194,8 +194,8 @@ func TestManualWebhookSingleAttemptIdempotencyAndCooldown(t *testing.T) {
 	// release the receiver before httptest.Close even on an assertion failure.
 	t.Cleanup(receiver.Close)
 	p.cfg.Webhook.AllowHTTP = true
-	p.secrets[p.cfg.Webhook.URLEnv] = receiver.URL
-	p.secrets[p.cfg.Webhook.HeadersEnv] = `{"Authorization":"Bearer SNAPSHOT-ORIGINAL"}`
+	p.secrets[p.cfg.Endpoints[0].URLEnv] = receiver.URL
+	p.secrets[p.cfg.Endpoints[0].HeadersEnv] = `{"Authorization":"Bearer SNAPSHOT-ORIGINAL"}`
 	cookie, csrf := login(t, p)
 	body := manualBody(p.revision, "single-test")
 	original := make(chan *httptest.ResponseRecorder, 1)
@@ -208,7 +208,7 @@ func TestManualWebhookSingleAttemptIdempotencyAndCooldown(t *testing.T) {
 		t.Fatal("receiver not reached")
 	}
 	statusRead := make(chan *httptest.ResponseRecorder, 1)
-	go func() { statusRead <- request(p, "GET", "/api/webhook/status", "", cookie, "") }()
+	go func() { statusRead <- request(p, "GET", "/api/webhook/status?webhook_id=default", "", cookie, "") }()
 	var status map[string]any
 	select {
 	case w := <-statusRead:
@@ -247,7 +247,6 @@ func TestManualWebhookSingleAttemptIdempotencyAndCooldown(t *testing.T) {
 	json.Unmarshal(settings.Body.Bytes(), &form)
 	form["dry_run"] = true
 	form["poll_interval"] = "15s"
-	form["clear_webhook"] = true
 	if w := request(p, "POST", "/api/settings", string(mustJSON(form)), cookie, csrf); w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
@@ -273,7 +272,7 @@ func TestManualWebhookSingleAttemptIdempotencyAndCooldown(t *testing.T) {
 	}
 	status = manualStatus(t, p, cookie)
 	last := status["last_test"].(map[string]any)
-	if status["configured"] != false || last["revision"] == status["revision"] || last["event_id"] != sending["event_id"] {
+	if status["configured"] != true || last["revision"] == status["revision"] || last["event_id"] != sending["event_id"] {
 		t.Fatal("configuration change lost historical test attribution")
 	}
 	if seconds := status["cooldown_seconds"].(float64); seconds <= 0 || seconds > 60 {
@@ -297,7 +296,7 @@ func TestManualWebhookRejectedResponseIsSafeAndNotRetried(t *testing.T) {
 	}))
 	defer receiver.Close()
 	p.cfg.Webhook.AllowHTTP = true
-	p.secrets[p.cfg.Webhook.URLEnv] = receiver.URL + "/PRIVATE?token=SECRET"
+	p.secrets[p.cfg.Endpoints[0].URLEnv] = receiver.URL + "/PRIVATE?token=SECRET"
 	cookie, csrf := login(t, p)
 	body := manualBody(p.revision, "reject-test")
 	w := request(p, "POST", "/api/webhook/test", body, cookie, csrf)
@@ -321,7 +320,7 @@ func TestManualWebhookCacheIsBounded(t *testing.T) {
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(204) }))
 	defer receiver.Close()
 	p.cfg.Webhook.AllowHTTP = true
-	p.secrets[p.cfg.Webhook.URLEnv] = receiver.URL
+	p.secrets[p.cfg.Endpoints[0].URLEnv] = receiver.URL
 	cookie, csrf := login(t, p)
 	seen := map[string]bool{}
 	for i := 0; i < 35; i++ {
@@ -362,7 +361,7 @@ func TestManualWebhookTimeoutIsUnknownWithoutRetry(t *testing.T) {
 	defer receiver.Close()
 	p.cfg.Webhook.AllowHTTP = true
 	p.cfg.Webhook.Timeout = 25 * time.Millisecond
-	p.secrets[p.cfg.Webhook.URLEnv] = receiver.URL + "/PRIVATE?token=SECRET"
+	p.secrets[p.cfg.Endpoints[0].URLEnv] = receiver.URL + "/PRIVATE?token=SECRET"
 	cookie, csrf := login(t, p)
 	body := manualBody(p.revision, "timeout-test")
 	w := request(p, "POST", "/api/webhook/test", body, cookie, csrf)
@@ -404,7 +403,7 @@ func TestManualWebhookSavedCredentialValidation(t *testing.T) {
 	var calls atomic.Int32
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }))
 	defer receiver.Close()
-	p.secrets[p.cfg.Webhook.URLEnv] = receiver.URL
+	p.secrets[p.cfg.Endpoints[0].URLEnv] = receiver.URL
 	cookie, csrf := login(t, p)
 	for _, tc := range []struct {
 		name, headers string
@@ -417,7 +416,7 @@ func TestManualWebhookSavedCredentialValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p.cfg.Webhook.AllowHTTP = tc.allowHTTP
-			p.secrets[p.cfg.Webhook.HeadersEnv] = tc.headers
+			p.secrets[p.cfg.Endpoints[0].HeadersEnv] = tc.headers
 			w := request(p, "POST", "/api/webhook/test", manualBody(p.revision, "credential-test"), cookie, csrf)
 			if w.Code != 400 || strings.Contains(w.Body.String(), "PRIVATE") || strings.Contains(w.Body.String(), receiver.URL) {
 				t.Fatalf("unsafe credential result: %d %s", w.Code, w.Body.String())
@@ -431,20 +430,20 @@ func TestManualWebhookSavedCredentialValidation(t *testing.T) {
 
 func TestManualWebhookStatus(t *testing.T) {
 	p, _ := setupPanel(t)
-	p.secrets[p.cfg.Webhook.URLEnv] = ""
+	p.secrets[p.cfg.Endpoints[0].URLEnv] = ""
 	p.cfg.DryRun = true
 	cookie, _ := login(t, p)
-	if w := request(p, "GET", "/api/webhook/status", "", nil, ""); w.Code != 401 {
+	if w := request(p, "GET", "/api/webhook/status?webhook_id=default", "", nil, ""); w.Code != 401 {
 		t.Fatalf("unauthenticated status=%d", w.Code)
 	}
 	doc := manualStatus(t, p, cookie)
-	if len(doc) != 5 || doc["configured"] != false || doc["dry_run"] != true || doc["revision"] != p.revision || doc["last_test"] != nil || doc["cooldown_seconds"] != float64(0) {
+	if len(doc) != 6 || doc["configured"] != false || doc["dry_run"] != true || doc["revision"] != p.revision || doc["last_test"] != nil || doc["cooldown_seconds"] != float64(0) {
 		t.Fatalf("unexpected status: %#v", doc)
 	}
-	p.secrets[p.cfg.Webhook.URLEnv] = "https://example.invalid/PRIVATE-ADDRESS?key=SECRET"
+	p.secrets[p.cfg.Endpoints[0].URLEnv] = "https://example.invalid/PRIVATE-ADDRESS?key=SECRET"
 	p.cfg.DryRun = false
 	doc = manualStatus(t, p, cookie)
-	if len(doc) != 5 || doc["configured"] != true || doc["dry_run"] != false {
+	if len(doc) != 6 || doc["configured"] != true || doc["dry_run"] != false {
 		t.Fatalf("configured status: %#v", doc)
 	}
 }

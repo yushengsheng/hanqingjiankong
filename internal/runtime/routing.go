@@ -26,18 +26,15 @@ func (r *namedRouter) Send(ctx context.Context, event model.Event) error {
 }
 
 // PrepareNamedSender constructs senders without making network requests.
-// The controller calls this only for a live, modern configuration.
+// The controller calls this only when live alerts are enabled.
 func PrepareNamedSender(cfg config.Config, lookup func(string) string) (monitor.Sender, error) {
 	used := make(map[string]bool)
-	if cfg.Alerts != nil {
-		for _, alert := range *cfg.Alerts {
-			for _, strategy := range alert.Strategies {
-				if strategy.WebhookID == "" {
-					return nil, errors.New("named webhook target unavailable")
-				}
-				used[strategy.WebhookID] = true
-			}
+	// The configuration compiler already excludes paused conditions.
+	for _, rule := range cfg.Rules {
+		if rule.WebhookID == "" {
+			return nil, errors.New("named webhook target unavailable")
 		}
+		used[rule.WebhookID] = true
 	}
 	if len(used) == 0 {
 		return nil, nil

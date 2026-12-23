@@ -41,7 +41,6 @@ func TestModernControllerRoutesPersistedEventsToSelectedTargets(t *testing.T) {
 	cfg.Webhook.AllowHTTP = true
 	cfg.Database = filepath.Join(t.TempDir(), "modern.db")
 	cfg.Markets = &config.MarketsConfig{Binance: config.MarketGroup{Symbols: []string{"BTCUSDT", "ETHUSDT"}}}
-	cfg.Rules = nil
 	strategy := config.Strategy{ID: "one", Window: time.Minute, Threshold: 5, Direction: "both", Cooldown: time.Hour, ResetRatio: .8, AnchorTolerance: time.Minute, MaxPriceAge: time.Minute}
 	alerts := []config.SymbolAlert{{Market: "binance", Symbol: "BTCUSDT", Strategies: []config.AlertStrategy{{Strategy: strategy, WebhookID: "A"}}}, {Market: "binance", Symbol: "ETHUSDT", Strategies: []config.AlertStrategy{{Strategy: strategy, WebhookID: "B"}}}}
 	endpoints := []config.Endpoint{{ID: "A", Name: "甲通知", URLEnv: "ROUTE_A", HeadersEnv: "ROUTE_A_HEADERS"}, {ID: "B", Name: "乙通知", URLEnv: "ROUTE_B", HeadersEnv: "ROUTE_B_HEADERS"}}
@@ -49,7 +48,7 @@ func TestModernControllerRoutesPersistedEventsToSelectedTargets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secrets := map[string]string{"ROUTE_A": a.URL, "ROUTE_B": b.URL, cfg.Webhook.URLEnv: ""}
+	secrets := map[string]string{"ROUTE_A": a.URL, "ROUTE_B": b.URL}
 	c, err := New(cfg, filepath.Join(t.TempDir(), "config.yaml"), secrets, nil, io.Discard)
 	if err != nil {
 		t.Fatalf("modern constructor ignored named endpoints: %v", err)
@@ -94,25 +93,21 @@ func TestModernApplyFencesOldDestinationAndDryRunSendsNothing(t *testing.T) {
 	cfg.DryRun = false
 	cfg.Webhook.AllowHTTP = true
 	cfg.Database = filepath.Join(t.TempDir(), "switch.db")
-	modern, err := config.UpgradeToSymbolAlerts(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
 	s := config.Strategy{ID: "one", Window: time.Minute, Threshold: 5, Direction: "both", Cooldown: time.Hour, ResetRatio: .8, AnchorTolerance: time.Minute, MaxPriceAge: time.Minute}
 	endpoints := []config.Endpoint{{ID: "a", Name: "甲", URLEnv: "SWITCH_A", HeadersEnv: "SWITCH_A_H"}, {ID: "b", Name: "乙", URLEnv: "SWITCH_B", HeadersEnv: "SWITCH_B_H"}}
 	alerts := []config.SymbolAlert{{Market: "binance", Symbol: "BTCUSDT", Strategies: []config.AlertStrategy{{Strategy: s, WebhookID: "a"}}}}
-	modern, err = config.WithAlerts(modern, alerts, endpoints)
+	cfg, err := config.WithAlerts(cfg, alerts, endpoints)
 	if err != nil {
 		t.Fatal(err)
 	}
 	secrets := map[string]string{"SWITCH_A": receiver.URL, "SWITCH_B": receiver.URL}
-	c, err := New(modern, filepath.Join(t.TempDir(), "config.yaml"), secrets, nil, io.Discard)
+	c, err := New(cfg, filepath.Join(t.TempDir(), "config.yaml"), secrets, nil, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { ctx, stop := context.WithCancel(context.Background()); stop(); _ = c.Run(ctx) }()
 	now := time.Now().UTC()
-	rule := modern.Rules[0]
+	rule := cfg.Rules[0]
 	q := model.Quote{Market: rule.Market, Symbol: rule.Symbol, Feed: "spot", Price: 110, Time: now}
 	a := q
 	a.Price = 100
@@ -121,7 +116,7 @@ func TestModernApplyFencesOldDestinationAndDryRunSendsNothing(t *testing.T) {
 		t.Fatal("pending creation failed", err)
 	}
 	alerts[0].Strategies[0].WebhookID = "b"
-	next, err := config.WithAlerts(modern, alerts, endpoints)
+	next, err := config.WithAlerts(cfg, alerts, endpoints)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,5 +142,53 @@ func TestModernApplyFencesOldDestinationAndDryRunSendsNothing(t *testing.T) {
 	}
 	if calls.Load() != 0 {
 		t.Fatal("dry-run sent named notification")
+	}
+}
+
+func TestDefaultDestinationAndPausePreserveOtherPendingNotifications(t *testing.T) {
+	c, cfg, values := repairLiveController(t)
+	first := config.AlertStrategy{WebhookID: cfg.Endpoints[0].ID, Strategy: config.Strategy{
+		ID: "one", Window: time.Minute, Threshold: 5, Direction: "up", Cooldown: time.Hour,
+		ResetRatio: .8, AnchorTolerance: time.Minute, MaxPriceAge: time.Minute,
+	}}
+	second := first
+	second.ID = "two"
+	conditions := []config.AlertStrategy{first, second}
+	changes := []config.SymbolAlert{{Market: "binance", Symbol: "BTCUSDT", Strategies: conditions}}
+	apply := func() {
+		t.Helper()
+		candidate, err := config.WithAlerts(cfg, changes, cfg.Endpoints)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Apply(candidate, values, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply()
+	now := time.Now()
+	old := c.active
+	seedRepairEvent(t, c, old.cfg.Rules[0], now)
+	other := seedRepairEvent(t, c, old.cfg.Rules[1], now)
+	cfg.DefaultWebhookID = first.WebhookID
+	apply()
+	jobs, err := c.active.db.Due(context.Background(), now, 10)
+	if err != nil || len(jobs) != 2 || c.active != old || old.cfg.DefaultWebhookID != first.WebhookID {
+		t.Fatal("changing default destination restarted monitoring or affected pending jobs")
+	}
+	conditions[0].Paused = true
+	apply()
+	jobs, err = c.active.db.Due(context.Background(), now, 10)
+	if err != nil || len(jobs) != 1 || jobs[0].Event.ID != other.ID || len(c.active.cfg.Rules) != 1 {
+		t.Fatal("pausing a rule did not cancel just its own pending notification")
+	}
+	conditions[1].Paused = true
+	apply()
+	if len(c.active.cfg.Rules) != 0 || len(ConfigWatchlist(c.active.cfg)) != 1 {
+		t.Fatal("pausing all conditions must preserve observation only")
+	}
+	sender, err := PrepareNamedSender(c.active.cfg, func(string) string { t.Fatal("paused rule needs no lookup"); return "" })
+	if err != nil || sender != nil {
+		t.Fatal("paused conditions still required a sender")
 	}
 }

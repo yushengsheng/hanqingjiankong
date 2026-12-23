@@ -20,7 +20,7 @@ func observationMonitor(t *testing.T, market string, f Feed) (*Monitor, *store.S
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	m, err := New(Options{Store: db, Watchlist: []WatchSymbol{{market, "QQQ"}, {market, "QQQ"}}, ObservationFeeds: map[string]Feed{market: f}, TTL: time.Minute, HistoryRetention: 32 * 24 * time.Hour, RequestTimeout: time.Second, MaxAttempts: 1, RetryInterval: time.Second})
+	m, err := New(Options{Store: db, Watchlist: []WatchSymbol{{market, "QQQ"}, {market, "QQQ"}}, Feeds: map[string]Feed{market: f}, TTL: time.Minute, HistoryRetention: 32 * 24 * time.Hour, RequestTimeout: time.Second, MaxAttempts: 1, RetryInterval: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,43 +48,24 @@ func TestObserveLatestOnlyWithoutStrategies(t *testing.T) {
 		t.Fatalf("observation produced event: %v %v", stats, err)
 	}
 }
-func TestPublicReferenceNeverEvaluatesAlerts(t *testing.T) {
-	now := time.Now().UTC()
-	q := model.Quote{Market: "alpaca", Symbol: "QQQ", Feed: "yahoo-public", Price: 110, Time: now}
-	a := q
-	a.Price = 100
-	a.Time = now.Add(-time.Hour)
-	f := &testFeed{quote: q, anchor: a}
-	m, db := observationMonitor(t, "alpaca", f)
-	m.opt.DryRun = true
-	m.opt.Rules = []model.Rule{{ID: "stock", Market: "alpaca", Symbol: "QQQ", Window: time.Hour, Threshold: 5, Direction: "up", ResetRatio: .8, AnchorTolerance: time.Minute, MaxPriceAge: time.Minute}}
-	m.opt.Feeds = map[string]Feed{"alpaca": f}
-	got := m.Tick(context.Background(), now)
-	stats, err := db.Stats(context.Background())
-	if len(got) != 1 || got[0].Status == "triggered" || f.anchorCalls != 0 || err != nil || stats["events"] != 0 {
-		t.Fatalf("public quote entered alert evaluation: %+v %+v %v", got, stats, err)
-	}
-}
-
-func TestObserveValidatesQuoteAndLabelsReference(t *testing.T) {
+func TestObserveValidatesQuote(t *testing.T) {
 	now := time.Now().UTC()
 	for name, tc := range map[string]struct {
 		market, status string
 		edit           func(*model.Quote)
 		err            error
 	}{
-		"public reference": {"alpaca", "delayed", func(q *model.Quote) { q.Feed = "yahoo-public"; q.Time = now.Add(-48 * time.Hour) }, nil},
-		"stale":            {"binance", "stale", func(q *model.Quote) { q.Time = now.Add(-3 * time.Minute) }, nil},
-		"market closed":    {"alpaca", "market_closed", func(q *model.Quote) {}, provider.ErrMarketClosed},
-		"network":          {"binance", "unavailable", func(q *model.Quote) {}, errors.New("https://secret.invalid/TOPSECRET")},
-		"identity":         {"binance", "unavailable", func(q *model.Quote) { q.Symbol = "OTHER" }, nil},
-		"market":           {"binance", "unavailable", func(q *model.Quote) { q.Market = "alpaca" }, nil},
-		"feed":             {"binance", "unavailable", func(q *model.Quote) { q.Feed = "" }, nil},
-		"zero":             {"binance", "unavailable", func(q *model.Quote) { q.Price = 0 }, nil},
-		"nan":              {"binance", "unavailable", func(q *model.Quote) { q.Price = math.NaN() }, nil},
-		"infinite":         {"binance", "unavailable", func(q *model.Quote) { q.Price = math.Inf(1) }, nil},
-		"future":           {"binance", "unavailable", func(q *model.Quote) { q.Time = now.Add(time.Minute) }, nil},
-		"missing time":     {"binance", "unavailable", func(q *model.Quote) { q.Time = time.Time{} }, nil},
+		"stale":         {"binance", "stale", func(q *model.Quote) { q.Time = now.Add(-3 * time.Minute) }, nil},
+		"market closed": {"alpaca", "market_closed", func(q *model.Quote) {}, provider.ErrMarketClosed},
+		"network":       {"binance", "unavailable", func(q *model.Quote) {}, errors.New("https://secret.invalid/TOPSECRET")},
+		"identity":      {"binance", "unavailable", func(q *model.Quote) { q.Symbol = "OTHER" }, nil},
+		"market":        {"binance", "unavailable", func(q *model.Quote) { q.Market = "alpaca" }, nil},
+		"feed":          {"binance", "unavailable", func(q *model.Quote) { q.Feed = "" }, nil},
+		"zero":          {"binance", "unavailable", func(q *model.Quote) { q.Price = 0 }, nil},
+		"nan":           {"binance", "unavailable", func(q *model.Quote) { q.Price = math.NaN() }, nil},
+		"infinite":      {"binance", "unavailable", func(q *model.Quote) { q.Price = math.Inf(1) }, nil},
+		"future":        {"binance", "unavailable", func(q *model.Quote) { q.Time = now.Add(time.Minute) }, nil},
+		"missing time":  {"binance", "unavailable", func(q *model.Quote) { q.Time = time.Time{} }, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			q := model.Quote{Market: tc.market, Symbol: "QQQ", Feed: "spot", Price: 100, Time: now}

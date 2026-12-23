@@ -3,24 +3,24 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Market Watch · 首次账户设置</title>
+  <title>行情监控 · 首次账户设置</title>
+  <link rel="icon" type="image/png" sizes="160x160" href="/assets/logo.png">
   <link rel="stylesheet" href="/setup.css">
   <script src="/setup.js" defer></script>
 </head>
 <body>
+  <header>
+    <div class="brand"><img class="mark" src="/assets/logo.png" width="48" height="36" alt=""><span>行情监控<small>Market Watch</small></span></div>
+  </header>
   <main>
-    <p class="brand">MARKET WATCH</p>
-    <h1>设置你的面板账户</h1>
-    <p>没有默认用户名或密码。仅持有服务器安装终端一次性链接的人可以完成此步骤。</p>
+    <h1>创建账户</h1>
     <p id="setup-message" role="status" aria-live="polite">正在检查设置状态…</p>
     <form id="setup-form" autocomplete="off">
       <fieldset id="setup-fields" disabled>
         <label for="username">用户名</label>
-        <input id="username" name="username" autocomplete="username" pattern="[A-Za-z0-9_\-]{1,40}" maxlength="40" required>
-        <p class="hint">1–40 位英文字母、数字、下划线或短横线。</p>
+        <input id="username" name="username" autocomplete="username" required spellcheck="false" autocapitalize="none">
         <label for="password">密码</label>
-        <input id="password" name="password" type="password" autocomplete="new-password" required aria-describedby="password-help">
-        <p id="password-help" class="hint">16–256 字节。可使用密码管理器生成并保存长密码。</p>
+        <input id="password" name="password" type="password" autocomplete="new-password" required>
         <label for="password-confirm">再次输入密码</label>
         <input id="password-confirm" name="password_confirm" type="password" autocomplete="new-password" required>
         <button id="setup-submit" type="submit" disabled>保存账户并前往登录</button>

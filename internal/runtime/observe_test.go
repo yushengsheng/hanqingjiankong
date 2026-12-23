@@ -23,13 +23,22 @@ func TestRuntimeObservationOnlyStatusAndRevisionClear(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.Binance.BaseURL = srv.URL
 	var err error
-	cfg, err = config.WithMarkets(cfg, config.MarketsConfig{Binance: config.MarketGroup{Symbols: []string{"BTCUSDT"}}})
+	cfg, err = config.WithAlerts(cfg, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := newController(t, cfg, nil)
 	c.tick(context.Background(), c.active)
 	status := statusMap(t, c)
+	fields := []string{"running", "dry_run", "poll_interval", "config_revision", "last_tick", "last_results", "watch_quotes", "stats", "recent_events"}
+	if len(status) != len(fields) {
+		t.Fatalf("watch status returned %d fields, expected %d", len(status), len(fields))
+	}
+	for _, field := range fields {
+		if _, ok := status[field]; !ok {
+			t.Errorf("missing status field %s", field)
+		}
+	}
 	raw, ok := status["watch_quotes"].([]any)
 	if !ok || len(raw) != 1 {
 		t.Fatalf("missing independent observation status: %v", status)
@@ -50,23 +59,8 @@ func TestRuntimeObservationOnlyStatusAndRevisionClear(t *testing.T) {
 	}
 }
 
-func TestRuntimeMissingCredentialsBlocksStrategyNotConfiguration(t *testing.T) {
-	cfg := testConfig(t)
-	cfg.Rules[0].Market = "alpaca"
-	cfg.Rules[0].Symbol = "QQQ"
-	c := newController(t, cfg, map[string]string{cfg.Alpaca.KeyEnv: "", cfg.Alpaca.SecretEnv: ""})
-	got := c.active.monitor.Tick(context.Background(), time.Now().UTC())
-	if len(got) != 1 || got[0].Status != "credentials_required" {
-		t.Fatalf("missing keys should block strategy explicitly: %+v", got)
-	}
-	stats, err := c.active.db.Stats(context.Background())
-	if err != nil || stats["events"] != 0 {
-		t.Fatalf("missing keys created events: %v %v", stats, err)
-	}
-}
-
 func TestWatchQuotesJSONSchema(t *testing.T) {
-	b, err := json.Marshal(monitor.Observation{Market: "alpaca", Symbol: "QQQ", Status: "delayed", Price: 100, QuoteTime: time.Now().UTC(), Feed: "yahoo-public"})
+	b, err := json.Marshal(monitor.Observation{Market: "alpaca", Symbol: "QQQ", Status: "watching", Price: 100, QuoteTime: time.Now().UTC(), Feed: "binance-stock-midpoint"})
 	if err != nil {
 		t.Fatal(err)
 	}

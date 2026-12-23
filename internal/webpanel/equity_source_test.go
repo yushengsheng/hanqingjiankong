@@ -3,7 +3,6 @@ package webpanel
 import (
 	"encoding/json"
 	"reflect"
-	"strings"
 	"testing"
 )
 
@@ -55,7 +54,7 @@ func TestFuturesStockAliasesAllTypedAPIsShareKeysAndKeepSecrets(t *testing.T) {
 		if w.Code != 200 {
 			t.Fatalf("alert %q: %d %s", alias, w.Code, w.Body.String())
 		}
-		if p.cfg.Markets.Alpaca.Symbols[0] != "QQQ" || len(*p.cfg.Alerts) != 1 || (*p.cfg.Alerts)[0].Symbol != "QQQ" {
+		if p.cfg.Markets.Alpaca.Symbols[0] != "QQQ" || len(p.cfg.Alerts) != 1 || p.cfg.Alerts[0].Symbol != "QQQ" {
 			t.Fatal("typed APIs disagreed on stock key")
 		}
 	}
@@ -65,13 +64,43 @@ func TestFuturesStockAliasesAllTypedAPIsShareKeysAndKeepSecrets(t *testing.T) {
 	}
 }
 
-func TestFuturesStockAlertWithoutAlpacaKeyHasNoCredentialNotice(t *testing.T) {
+func TestFuturesStockAlertSave(t *testing.T) {
 	p := savedDeskFixture(t)
 	p.cfg.EquitySource = "binance_futures"
-	p.secrets[p.cfg.Alpaca.KeyEnv] = ""
-	p.secrets[p.cfg.Alpaca.SecretEnv] = ""
 	w := directAlertAPI(p, p.saveSymbolAlerts, alertFixtureBody(p, "alpaca", "AAPL", "desk"))
-	if w.Code != 200 || strings.Contains(w.Body.String(), "credentials_required") {
+	if w.Code != 200 {
 		t.Fatalf("public feed requires credentials: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestExistingSymbolsTakePriorityOverInputAliases(t *testing.T) {
+	p := savedDeskFixture(t)
+	p.cfg.EquitySource = "binance_futures"
+	stocks := []string{"QQQ", "QQQUSDT"}
+	crypto := []string{"BTCUSDT", "BTC-USDT"}
+	p.cfg.Markets.Alpaca.Symbols = stocks
+	p.cfg.Markets.Binance.Symbols = crypto
+	cookie, csrf := login(t, p)
+	post := func(path, body string) {
+		t.Helper()
+		if w := request(p, "POST", path, body, cookie, csrf); w.Code != 200 {
+			t.Fatalf("%s returned %d", path, w.Code)
+		}
+	}
+	post("/api/settings", string(mustJSON(p.publicSettings())))
+	if !reflect.DeepEqual(p.cfg.Markets.Alpaca.Symbols, stocks) || !reflect.DeepEqual(p.cfg.Markets.Binance.Symbols, crypto) {
+		t.Fatal("settings renamed an existing symbol")
+	}
+	for _, symbol := range stocks {
+		post("/api/symbol-alerts", alertFixtureBody(p, "alpaca", symbol, "desk"))
+	}
+	post("/api/watchlist", string(mustJSON(map[string]any{"revision": p.revision, "market": "alpaca", "symbols": stocks})))
+	if len(p.cfg.Alerts) != 2 {
+		t.Fatal("watchlist collapsed two distinct symbols")
+	}
+	post("/api/symbol-alerts", string(mustJSON(map[string]any{"revision": p.revision, "market": "alpaca", "symbol": "QQQUSDT", "strategies": []any{}})))
+	cfg, _, err := LoadManaged(p.opt.StatePath, p.cfg)
+	if err != nil || len(cfg.Alerts) != 1 || cfg.Alerts[0].Symbol != "QQQ" || len(cfg.Rules) != 1 || cfg.Rules[0].Symbol != "QQQ" {
+		t.Fatal("clearing an alert affected the other symbol")
 	}
 }

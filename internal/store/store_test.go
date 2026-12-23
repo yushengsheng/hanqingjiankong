@@ -39,7 +39,7 @@ func TestHistoricalReferenceRequiresRealBoundedTimestamp(t *testing.T) {
 	}
 }
 
-func TestStockSpreadQualifiedHistoryKeepsButSkipsLegacy(t *testing.T) {
+func TestStockAnchorsRequireSpreadQualifiedHistory(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "stock.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -62,7 +62,7 @@ func TestStockSpreadQualifiedHistoryKeepsButSkipsLegacy(t *testing.T) {
 	}
 	var old float64
 	if err := s.db.QueryRowContext(ctx, "SELECT price FROM quotes WHERE market='alpaca' AND symbol='IVV' AND feed=? AND ts=?", feed, now.UnixNano()).Scan(&old); err != nil || old != 727.075 {
-		t.Fatalf("legacy row changed: %v %v", old, err)
+		t.Fatalf("unqualified row changed: %v %v", old, err)
 	}
 }
 
@@ -145,6 +145,11 @@ func TestDataQualityDryRunRearmAndIndependentDirections(t *testing.T) {
 		if _, err = s.Evaluate(ctx, r, bad, base, now, time.Minute, true); err == nil {
 			t.Fatalf("accepted invalid price %v", price)
 		}
+	}
+	badRule := r
+	badRule.ResetRatio = math.NaN()
+	if _, err = s.Evaluate(ctx, badRule, q, base, now, time.Minute, true); err != ErrInvalidData {
+		t.Fatal("accepted invalid reset ratio")
 	}
 	stale := q
 	stale.Time = now.Add(-2 * time.Minute)
@@ -248,7 +253,7 @@ func TestDuplicateOrOlderTickDoesNotResetActiveState(t *testing.T) {
 	}
 }
 
-func TestCancelPendingStopsObsoleteWebhook(t *testing.T) {
+func TestFenceStopsObsoleteWebhook(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "cancel.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -264,7 +269,7 @@ func TestCancelPendingStopsObsoleteWebhook(t *testing.T) {
 	if e, err := s.Evaluate(ctx, r, q, a, now, time.Minute, false); err != nil || e == nil {
 		t.Fatalf("first %v %v", e, err)
 	}
-	if err = s.CancelPending(ctx); err != nil {
+	if err = s.FenceNotifications(ctx, func(model.Event) bool { return true }); err != nil {
 		t.Fatal(err)
 	}
 	jobs, err := s.Due(ctx, now, 10)

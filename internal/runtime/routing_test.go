@@ -39,11 +39,8 @@ func TestPrepareNamedSenderRoutesOriginalEventTarget(t *testing.T) {
 	a, b := receiver("A"), receiver("B")
 	defer a.Close()
 	defer b.Close()
-	alerts := []config.SymbolAlert{
-		{Market: "binance", Symbol: "BTCUSDT", Strategies: []config.AlertStrategy{{WebhookID: "A"}}},
-		{Market: "binance", Symbol: "ETHUSDT", Strategies: []config.AlertStrategy{{WebhookID: "B"}}},
-	}
-	cfg := config.Config{Alerts: &alerts, Endpoints: []config.Endpoint{
+	rules := []model.Rule{{WebhookID: "A"}, {WebhookID: "B"}}
+	cfg := config.Config{Rules: rules, Endpoints: []config.Endpoint{
 		{ID: "A", URLEnv: "A_URL", HeadersEnv: "A_HEADERS"},
 		{ID: "B", URLEnv: "B_URL", HeadersEnv: "B_HEADERS"},
 	}, Webhook: config.WebhookConfig{Timeout: time.Second, AllowHTTP: true}}
@@ -54,7 +51,7 @@ func TestPrepareNamedSenderRoutesOriginalEventTarget(t *testing.T) {
 	}
 	// A queued event retains its original destination after current rules and
 	// secret inputs change; the router must not re-resolve either at Send time.
-	alerts[0].Strategies[0].WebhookID = "B"
+	rules[0].WebhookID = "B"
 	cfg.Endpoints[0].ID = "renamed"
 	secrets["A_URL"] = b.URL
 	secrets["A_HEADERS"] = `{"Authorization":"secret-B"}`
@@ -81,8 +78,8 @@ func TestPrepareNamedSenderRejectsMissingReferencedTarget(t *testing.T) {
 	}))
 	defer receiver.Close()
 	for _, target := range []string{"", "missing"} {
-		alerts := []config.SymbolAlert{{Strategies: []config.AlertStrategy{{WebhookID: target}}}}
-		cfg := config.Config{Alerts: &alerts, Endpoints: []config.Endpoint{{ID: "default", URLEnv: "URL"}}, Webhook: config.WebhookConfig{Timeout: time.Second, AllowHTTP: true}}
+		rules := []model.Rule{{WebhookID: target}}
+		cfg := config.Config{Rules: rules, Endpoints: []config.Endpoint{{ID: "default", URLEnv: "URL"}}, Webhook: config.WebhookConfig{Timeout: time.Second, AllowHTTP: true}}
 		sender, err := PrepareNamedSender(cfg, func(name string) string {
 			if name == "URL" {
 				return receiver.URL
@@ -105,8 +102,8 @@ func TestNamedRouterRejectsUnknownWithoutFallback(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer receiver.Close()
-	alerts := []config.SymbolAlert{{Strategies: []config.AlertStrategy{{WebhookID: "default"}}}}
-	cfg := config.Config{Alerts: &alerts, Endpoints: []config.Endpoint{{ID: "default", URLEnv: "URL"}}, Webhook: config.WebhookConfig{Timeout: time.Second, AllowHTTP: true}}
+	rules := []model.Rule{{WebhookID: "default"}}
+	cfg := config.Config{Rules: rules, Endpoints: []config.Endpoint{{ID: "default", URLEnv: "URL"}}, Webhook: config.WebhookConfig{Timeout: time.Second, AllowHTTP: true}}
 	sender, err := PrepareNamedSender(cfg, func(name string) string {
 		if name == "URL" {
 			return receiver.URL
@@ -131,8 +128,8 @@ func TestNamedRouterRejectsUnknownWithoutFallback(t *testing.T) {
 }
 
 func TestPrepareNamedSenderSkipsUnconfiguredUnusedEndpoint(t *testing.T) {
-	alerts := []config.SymbolAlert{{Strategies: []config.AlertStrategy{{WebhookID: "A"}}}}
-	cfg := config.Config{Alerts: &alerts, Endpoints: []config.Endpoint{
+	rules := []model.Rule{{WebhookID: "A"}}
+	cfg := config.Config{Rules: rules, Endpoints: []config.Endpoint{
 		{ID: "default", URLEnv: "UNSET_URL", HeadersEnv: "UNSET_HEADERS"},
 		{ID: "A", URLEnv: "A_URL"},
 	}, Webhook: config.WebhookConfig{Timeout: time.Second}}
@@ -148,8 +145,8 @@ func TestPrepareNamedSenderSkipsUnconfiguredUnusedEndpoint(t *testing.T) {
 }
 
 func TestPrepareNamedSenderRejectsDuplicateEndpointID(t *testing.T) {
-	alerts := []config.SymbolAlert{{Strategies: []config.AlertStrategy{{WebhookID: "A"}}}}
-	cfg := config.Config{Alerts: &alerts, Endpoints: []config.Endpoint{{ID: "A", URLEnv: "A_URL"}, {ID: "A", URLEnv: "B_URL"}}, Webhook: config.WebhookConfig{Timeout: time.Second}}
+	rules := []model.Rule{{WebhookID: "A"}}
+	cfg := config.Config{Rules: rules, Endpoints: []config.Endpoint{{ID: "A", URLEnv: "A_URL"}, {ID: "A", URLEnv: "B_URL"}}, Webhook: config.WebhookConfig{Timeout: time.Second}}
 	sender, err := PrepareNamedSender(cfg, func(name string) string {
 		if strings.HasSuffix(name, "_URL") {
 			return "https://example.invalid/never-requested"
@@ -179,8 +176,8 @@ func TestPrepareNamedSenderValidatesEveryConfiguredEndpointSafely(t *testing.T) 
 		{name: "nonloopback HTTP forbidden", url: "http://example.invalid/path?token=secret-token", timeout: time.Second, allowHTTP: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			alerts := []config.SymbolAlert{{Strategies: []config.AlertStrategy{{WebhookID: "A"}}}}
-			cfg := config.Config{Alerts: &alerts, Endpoints: []config.Endpoint{{ID: "A", URLEnv: "SECRET_URL_ENV", HeadersEnv: "SECRET_HEADERS_ENV"}}, Webhook: config.WebhookConfig{Timeout: tc.timeout, AllowHTTP: tc.allowHTTP}}
+			rules := []model.Rule{{WebhookID: "A"}}
+			cfg := config.Config{Rules: rules, Endpoints: []config.Endpoint{{ID: "A", URLEnv: "SECRET_URL_ENV", HeadersEnv: "SECRET_HEADERS_ENV"}}, Webhook: config.WebhookConfig{Timeout: tc.timeout, AllowHTTP: tc.allowHTTP}}
 			sender, err := PrepareNamedSender(cfg, func(name string) string {
 				if name == "SECRET_URL_ENV" {
 					return tc.url
@@ -200,8 +197,8 @@ func TestPrepareNamedSenderValidatesEveryConfiguredEndpointSafely(t *testing.T) 
 }
 
 func TestPrepareNamedSenderRejectsUnconfiguredSecondUsedTarget(t *testing.T) {
-	alerts := []config.SymbolAlert{{Strategies: []config.AlertStrategy{{WebhookID: "A"}, {WebhookID: "B"}}}}
-	cfg := config.Config{Alerts: &alerts, Endpoints: []config.Endpoint{{ID: "A", URLEnv: "A_URL"}, {ID: "B", URLEnv: "B_URL"}}, Webhook: config.WebhookConfig{Timeout: time.Second}}
+	rules := []model.Rule{{WebhookID: "A"}, {WebhookID: "B"}}
+	cfg := config.Config{Rules: rules, Endpoints: []config.Endpoint{{ID: "A", URLEnv: "A_URL"}, {ID: "B", URLEnv: "B_URL"}}, Webhook: config.WebhookConfig{Timeout: time.Second}}
 	sender, err := PrepareNamedSender(cfg, func(name string) string {
 		if name == "A_URL" {
 			return "https://example.invalid/never-requested"
@@ -214,8 +211,8 @@ func TestPrepareNamedSenderRejectsUnconfiguredSecondUsedTarget(t *testing.T) {
 }
 
 func TestPrepareNamedSenderNoAlertsNeedsNoSecrets(t *testing.T) {
-	for _, alerts := range [][]config.SymbolAlert{nil, {}, {{Market: "binance", Symbol: "BTCUSDT"}}} {
-		cfg := config.Config{Alerts: &alerts, Endpoints: []config.Endpoint{{ID: "default", URLEnv: "UNSET_URL", HeadersEnv: "UNSET_HEADERS"}}}
+	for _, rules := range [][]model.Rule{nil, {}} {
+		cfg := config.Config{Rules: rules, Endpoints: []config.Endpoint{{ID: "default", URLEnv: "UNSET_URL", HeadersEnv: "UNSET_HEADERS"}}}
 		sender, err := PrepareNamedSender(cfg, func(string) string {
 			t.Fatal("observation-only configuration must not read webhook secrets")
 			return ""

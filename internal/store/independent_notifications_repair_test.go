@@ -10,78 +10,67 @@ import (
 	"marketwatch/internal/model"
 )
 
-func TestIndependentFenceCoversPendingAndRetainedIMIncludingExpired(t *testing.T) {
+// Seed historical rows directly. Production inserts ordinary events via Evaluate.
+func insertAuditEvent(ctx context.Context, s *Store, event model.Event, dry bool) error {
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, "INSERT INTO events(id,payload,created,dry_run) VALUES(?,?,?,?)",
+		event.ID, string(payload), event.CreatedAt.UnixNano(), dry || event.Test)
+	return err
+}
+
+func TestFenceCancelsPendingChannelOnly(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "fence.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 	cases := []struct {
-		id                             string
-		expiry                         time.Time
-		pending, invalidate, cancelled bool
+		id, webhook, telegram, wantWebhook, wantTelegram string
 	}{
-		{"old-pending", now.Add(23 * time.Hour), true, true, true},
-		{"old-expired-pending", now.Add(-time.Hour), true, true, true},
-		{"old-unexpired-im", now.Add(time.Hour), false, true, true},
-		{"old-expired-im", now.Add(-time.Hour), false, true, true},
-		{"ordinary-pending", now.Add(time.Hour), true, false, false},
-		{"ordinary-im", now.Add(time.Hour), false, false, false},
+		{"webhook-only", "pending", "accepted", "cancelled", "accepted"},
+		{"telegram-only", "accepted", "retryable", "accepted", "cancelled"},
+		{"both", "pending", "pending", "cancelled", "cancelled"},
+		{"unchanged", "pending", "pending", "pending", "pending"},
+		{"uncertain", "failed", "unknown", "failed", "unknown"},
+		{"terminal", "expired", "accepted", "expired", "accepted"},
 	}
 	for _, tc := range cases {
-		e := model.Event{ID: tc.id, RuleID: tc.id, CreatedAt: now.Add(-25 * time.Hour), ExpiresAt: tc.expiry}
-		if err := s.RecordEvent(ctx, e, false); err != nil {
+		e := model.Event{ID: tc.id, CreatedAt: now.Add(-25 * time.Hour), ExpiresAt: now.Add(-time.Hour)}
+		if err := insertAuditEvent(ctx, s, e, false); err != nil {
 			t.Fatal(err)
 		}
-		if tc.pending {
-			payload, err := json.Marshal(e)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := s.db.Exec("INSERT INTO outbox(id,payload,status,next_at,expires) VALUES(?,?,'pending',?,?)", e.ID, string(payload), e.CreatedAt.UnixNano(), e.ExpiresAt.UnixNano()); err != nil {
-				t.Fatal(err)
-			}
+		if _, err := s.db.Exec("INSERT INTO outbox(id,payload,status,next_at,expires) VALUES(?,'{}',?,0,0)", tc.id, tc.webhook); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.Exec("INSERT INTO telegram_outbox(id,route,status,next_at,expires) VALUES(?,'desk',?,0,0)", tc.id, tc.telegram); err != nil {
+			t.Fatal(err)
 		}
 	}
+	checked := 0
 	if err := s.FenceNotifications(ctx, func(e model.Event) bool {
-		for _, tc := range cases {
-			if tc.id == e.ID {
-				return tc.invalidate
-			}
-		}
-		return false
+		checked++
+		return e.ID != "unchanged"
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if checked != 4 {
+		t.Fatalf("fence inspected %d snapshots, want exactly 4 with pending tasks", checked)
+	}
 	for _, tc := range cases {
-		t.Run(tc.id, func(t *testing.T) {
-			var count int
-			if err := s.db.QueryRow("SELECT count(*) FROM notification_cancellations WHERE event_id=?", tc.id).Scan(&count); err != nil {
-				t.Fatal(err)
-			}
-			if (count == 1) != tc.cancelled {
-				t.Errorf("cancellation=%d want=%v", count, tc.cancelled)
-			}
-			if tc.pending {
-				var status string
-				if err := s.db.QueryRow("SELECT status FROM outbox WHERE id=?", tc.id).Scan(&status); err != nil {
-					t.Fatal(err)
-				}
-				want := "pending"
-				if tc.cancelled {
-					want = "cancelled"
-				}
-				if status != want {
-					t.Errorf("status=%q want=%q", status, want)
-				}
-			}
-		})
+		var status string
+		if err := s.db.QueryRow("SELECT status FROM outbox WHERE id=?", tc.id).Scan(&status); err != nil || status != tc.wantWebhook {
+			t.Fatalf("%s: webhook status=%s want=%s err=%v", tc.id, status, tc.wantWebhook, err)
+		}
+		checkTelegramStatus(t, s, tc.id, tc.wantTelegram)
 	}
 }
 
-func TestIndependentPruneKeepsCancellationsForRetainedEvents(t *testing.T) {
+func TestPruneKeepsUnresolvedAndFreshEvents(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "prune.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -101,13 +90,12 @@ func TestIndependentPruneKeepsCancellationsForRetainedEvents(t *testing.T) {
 		{"failed", "failed", old, false},
 		{"expired", "expired", old, false},
 		{"cancelled", "cancelled", old, false},
-		{"im", "", old, false},
 		{"fresh", "", now, true},
-		{"sentinel", "", old, true},
+		{"old-audit", "", old, false},
 	}
 	for _, tc := range cases {
 		e := model.Event{ID: tc.id, CreatedAt: tc.created}
-		if err := s.RecordEvent(ctx, e, false); err != nil {
+		if err := insertAuditEvent(ctx, s, e, false); err != nil {
 			t.Fatal(err)
 		}
 		if tc.status != "" {
@@ -115,34 +103,17 @@ func TestIndependentPruneKeepsCancellationsForRetainedEvents(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, err := s.db.Exec("INSERT INTO notification_cancellations(event_id,reason) VALUES(?,'configuration_changed')", tc.id); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := s.db.Exec("INSERT INTO notification_cancellations(event_id,reason) VALUES('orphan','configuration_changed')"); err != nil {
-		t.Fatal(err)
 	}
 	if err := s.Prune(ctx, now.Add(-24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range cases {
-		t.Run(tc.id, func(t *testing.T) {
-			for _, query := range []string{
-				"SELECT count(*) FROM events WHERE id=?",
-				"SELECT count(*) FROM notification_cancellations WHERE event_id=?",
-			} {
-				var count int
-				if err := s.db.QueryRow(query, tc.id).Scan(&count); err != nil {
-					t.Fatal(err)
-				}
-				if (count == 1) != tc.retained {
-					t.Errorf("%s: count=%d want retained=%v", query, count, tc.retained)
-				}
-			}
-		})
-	}
-	var orphan int
-	if err := s.db.QueryRow("SELECT count(*) FROM notification_cancellations WHERE event_id='orphan'").Scan(&orphan); err != nil || orphan != 1 {
-		t.Fatalf("orphan cancellation lost: %d %v", orphan, err)
+		var count int
+		if err := s.db.QueryRow("SELECT count(*) FROM events WHERE id=?", tc.id).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if (count == 1) != tc.retained {
+			t.Errorf("%s: count=%d want retained=%v", tc.id, count, tc.retained)
+		}
 	}
 }

@@ -4,9 +4,9 @@
     element.hidden = !text;
   }
 
-  async function api(path, { method = 'GET', body, controller = new AbortController() } = {}) {
+  async function api(path, { method = 'GET', body, onHeaders } = {}) {
+    const controller = new AbortController();
     const headers = { Accept: 'application/json' };
-    if (method === 'GET' && path === '/api/status') headers['X-Market-Watch-View'] = 'panel';
     if (method !== 'GET') {
       headers['Content-Type'] = 'application/json';
       if (state.csrf) headers['X-CSRF-Token'] = state.csrf;
@@ -24,6 +24,7 @@
         error.status = response.status;
         throw error;
       }
+      onHeaders?.(response.headers);
       return data;
     } catch (error) {
       if (error.status) throw error;
@@ -31,44 +32,39 @@
     } finally { window.clearTimeout(timeout); }
   }
 
+  // Session checks can overlap before either response establishes a new authenticated epoch.
+  let sessionAttempt = 0;
+
   function showLogin(text = '', kind = '') {
-    resetEquation();
+    sessionAttempt++;
+    if (window.history.state) window.history.replaceState(null, '');
+    clearTelegramInputs();
     invalidateDiagnostics();
     state.csrf = '';
     state.authenticated = false;
+    syncBlackFriday();
     state.epoch += 1;
     window.clearTimeout(state.statusTimer);
-    window.clearTimeout(stockRankExpiryTimer);
     state.statusBusy = false;
-    state.webhookStatus = null;
-    state.webhookStatusBusy = false;
-    state.webhookStatusError = '';
     state.webhookTesting = false;
-    state.webhookAttempt = null;
-    state.webhookNotice = '';
     state.loading = false;
-    state.saving = false;
-    state.watchSaving = false;
+    state.pending = '';
     state.baseline = null;
-    state.modern = false; state.alertEditor = null; state.alertDrafts.clear(); state.symbolAppliedTemplate.clear(); state.templateDrafts = []; state.templateEditor = null; state.templateDirty = false; state.endpointDirty = false; state.endpointTests.clear(); state.historyFilter = 'all'; state.recentEvents = [];
-    state.extremeMarket = state.extremeCrypto = 'binance'; state.extremeWindow = {}; state.extremeStatus = state.stockExtremeStatus = null;
-    state.stockRankNeedsRefresh = true;
-    state.stockWatchDisplay = null;
-    state.stockWatchDisplayCurrent = false;
-    state.extremeEdits = {}; state.extremeNotices = {}; state.extremeSaving = null;
-    resetStockDirectory();
-    resetSpotDirectory();
-    resetBinanceCatalogEditor();
+    state.externalLinks = null;
+    state.lastStatus = null;
+    state.alertEditor = null; state.alertDrafts.clear(); state.templateEditor = null; state.endpointDirty = false; state.endpointTests.clear(); state.historyFilter = 'all'; state.recentEvents = [];
     state.templateEdits.clear(); state.templateEditorInitial = '';
-    state.revision = '';
     state.dirty = false;
     state.conflict = false;
+    $('.page-heading').inert = $('#app-view .topbar').inert = false;
     $('#app-view').hidden = true;
-    $('#runtime-control').hidden = true;
-    renderSavedRuntime();
-    $('#runtime-toggle').inert = false;
-    $('#runtime-toggle').setAttribute('aria-expanded', 'false');
+    closeNavigation();
     $('#login-view').hidden = false;
+    board = null;
+    $('.market-actions').replaceChildren();
+    document.querySelectorAll('.page-heading .subnav').forEach(el => el.remove());
+    $('#navigation-slot').replaceChildren();
+    $('#status-slot').replaceChildren();
     $('#configuration-slot').replaceChildren();
     $('#password').value = '';
     $('#login-fields').disabled = false;
@@ -77,7 +73,6 @@
   }
 
   async function loadAuthenticated(csrf) {
-    resetEquation();
     invalidateDiagnostics();
     if (typeof csrf !== 'string' || !csrf) throw new Error('服务器未返回安全令牌，请重新登录。');
     state.csrf = csrf;
@@ -85,31 +80,33 @@
     state.epoch += 1;
     window.clearTimeout(state.statusTimer);
     state.statusBusy = false;
-    state.stockRankNeedsRefresh = true;
-    state.stockWatchDisplay = null;
-    state.stockWatchDisplayCurrent = false;
-    resetStockDirectory();
-    resetSpotDirectory();
-    resetBinanceCatalogEditor();
+    state.lastStatus = null;
+    state.recentEvents = [];
     $('#password').value = '';
     $('#login-view').hidden = true;
     $('#app-view').hidden = false;
-    $('#connection-badge').textContent = '已登录';
     $('#retry-settings').hidden = true;
     message($('#page-message'), '');
+    const restoreTemplates = window.history.state?.templates === true;
+    const epoch = state.epoch;
     mountConfiguration();
     await reloadSettings(false);
+    if (epoch !== state.epoch) return;
+    if (restoreTemplates && state.tab === 'alerts') openTemplateManager();
     if (state.authenticated) await refreshStatus();
   }
 
   async function restoreSession() {
+    const attempt = ++sessionAttempt;
     $('#login-fields').disabled = true;
     $('#session-retry').hidden = true;
     message($('#login-message'), '正在检查登录状态…');
     try {
       const data = await api('/api/session');
+      if (attempt !== sessionAttempt) return;
       await loadAuthenticated(data.csrf);
     } catch (error) {
+      if (attempt !== sessionAttempt) return;
       showLogin(error.status === 401 ? '' : error.message, error.status === 401 ? '' : 'error');
       $('#session-retry').hidden = error.status === 401;
     }
@@ -118,26 +115,27 @@
   $('#login-form').addEventListener('submit', async event => {
     event.preventDefault();
     if (!$('#login-form').reportValidity()) return;
+    const attempt = ++sessionAttempt;
     $('#login-fields').disabled = true;
     $('#login-button').textContent = '正在登录…';
     message($('#login-message'), '');
     try {
-      const data = await api('/api/login', { method: 'POST', body: { username: $('#username').value.trim(), password: $('#password').value } });
+      const data = await api('/api/login', { method: 'POST', body: { username: $('#username').value, password: $('#password').value } });
+      if (attempt !== sessionAttempt) return;
       $('#password').value = '';
       await loadAuthenticated(data.csrf);
     } catch (error) {
+      if (attempt !== sessionAttempt) return;
       $('#password').value = '';
       showLogin(error.message, 'error');
       $('#password').focus();
-    } finally { $('#login-fields').disabled = false; }
+    } finally { if (attempt === sessionAttempt) $('#login-fields').disabled = false; }
   });
 
   $('#logout-button').addEventListener('click', async () => {
-    if (state.saving || state.watchSaving || state.extremeSaving || state.binanceCatalogSaving || state.loggingOut) return;
-    if ((state.dirty || hasIndependentDrafts()) && !window.confirm('退出登录将放弃所有未保存的更改，包括新填写的凭据。继续退出吗？')) return;
+    if (state.pending || state.loggingOut) return;
+    if (hasUnsavedChanges() && !window.confirm('退出登录将放弃所有未保存的更改，包括新填写的凭据。继续退出吗？')) return;
     state.loggingOut = true;
-    invalidateEquation();
-    invalidateSpotDirectory();
     window.clearTimeout(state.statusTimer);
     updateFormState();
     const epoch = state.epoch;
@@ -159,41 +157,64 @@
     } finally {
       state.loggingOut = false;
       $('#logout-button').disabled = false;
-      if (state.authenticated) { updateFormState(); refreshStatus(); syncEquationVisibility(); }
+      if (state.authenticated) { updateFormState(); refreshStatus(); }
     }
   });
   window.addEventListener('beforeunload', event => {
-    if (!state.dirty && !hasIndependentDrafts() && !state.saving && !state.watchSaving && !state.extremeSaving && !state.binanceCatalogSaving) return;
+    if (!hasUnsavedChanges() && !state.pending) return;
     event.preventDefault();
     event.returnValue = '';
   });
   document.addEventListener('visibilitychange', () => {
-    invalidateEquation();
-    syncEquationVisibility();
+    syncBlackFriday();
     invalidateDiagnostics();
     window.clearTimeout(state.statusTimer);
-    markStockRankLastRead();
-    if (document.hidden) invalidateSpotDirectory();
-    else if (state.authenticated) refreshStatus();
+    markStatusLastRead();
+    if (!document.hidden && state.authenticated) refreshStatus();
   });
   window.addEventListener('pagehide', () => {
-    invalidateEquation();
+    syncBlackFriday(false);
+    clearTelegramInputs();
     invalidateDiagnostics();
     window.clearTimeout(state.statusTimer);
-    markStockRankLastRead();
-    invalidateSpotDirectory();
+    markStatusLastRead();
     $('#password').value = '';
-    if ($('#binance-catalog-key')) $('#binance-catalog-key').value = '';
   });
   window.addEventListener('pageshow', event => {
     if (event.persisted) restoreSession();
   });
   $('#retry-settings').addEventListener('click', () => reloadSettings(false));
-  $('#runtime-toggle').addEventListener('click', () => {
-    if (state.tab !== 'connections' || !$('#runtime-section')) return;
-    const open = $('#runtime-section').hidden;
-    showRuntimeEditor(open);
-    if (open) $('#dry-run').focus();
+  const menuToggle = $('#menu-toggle');
+  function closeNavigation() {
+    menuToggle.setAttribute('aria-expanded', 'false');
+  }
+  menuToggle.addEventListener('click', () => {
+    const opening = menuToggle.getAttribute('aria-expanded') !== 'true';
+    menuToggle.setAttribute('aria-expanded', String(opening));
+    const current = $('.section-nav [aria-current]');
+    if (opening && current) {
+      current.focus({ preventScroll: true });
+    }
+  });
+  document.addEventListener('click', event => {
+    if (!event.target.closest('.topbar')) closeNavigation();
+  });
+  $('.topbar').addEventListener('keydown', event => {
+    if (event.key === 'Escape' && menuToggle.getAttribute('aria-expanded') === 'true') {
+      closeNavigation();
+      menuToggle.focus();
+    }
+  });
+  $('.topbar').addEventListener('focusout', event => {
+    if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) closeNavigation();
+  });
+  window.matchMedia?.('(max-width: 900px)').addEventListener('change', closeNavigation);
+  document.addEventListener('keydown', event => {
+    if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey || event.target.closest('input,textarea,select,[contenteditable]') ||
+        state.tab !== 'monitor' || !state.authenticated || state.alertEditor || $('#settings-form')?.inert) return;
+    event.preventDefault();
+    closeNavigation();
+    $('#watch-search')?.focus();
   });
   $('#session-retry').addEventListener('click', restoreSession);
   restoreSession();

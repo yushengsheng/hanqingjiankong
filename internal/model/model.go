@@ -5,10 +5,21 @@ import (
 	"time"
 )
 
+// Feed values are persisted in history, cooldown keys and alert payloads.
 const (
+	BinanceSpotFeed          = "spot"
+	BinanceEquityPerpFeed    = "binance-equity-perp-last"
 	BinanceStockMidpointFeed = "binance-stock-midpoint"
 	MaxStockSpreadPercent    = 1.0
 )
+
+// StockSession is a display-only snapshot. ReceivedAt is not the closing time.
+type StockSession struct {
+	Close         float64   `json:"close"`
+	PreviousClose float64   `json:"previous_close,omitempty"`
+	Phase         string    `json:"phase"`
+	ReceivedAt    time.Time `json:"received_at"`
+}
 
 // Quote is a source-identified trade, midpoint or closed-bar price with its market timestamp.
 type Quote struct {
@@ -38,9 +49,18 @@ func StockSpreadExceedsLimit(percent float64) bool {
 	return percent > MaxStockSpreadPercent+1e-12
 }
 
+func (q Quote) ChangePercent(anchor Quote) float64 {
+	return (q.Price/anchor.Price - 1) * 100
+}
+
+// ReachesThreshold tolerates rounding at the percentage boundary.
+func ReachesThreshold(magnitude, threshold float64) bool {
+	return magnitude+1e-10 >= threshold
+}
+
 type Rule struct {
 	ID              string
-	WebhookID       string `json:"WebhookID,omitempty"`
+	WebhookID       string `json:"WebhookID"`
 	Market          string
 	Symbol          string
 	Window          time.Duration
@@ -58,7 +78,7 @@ type Event struct {
 	WebhookStatus string    `json:"webhook_status,omitempty"`
 	Message       string    `json:"message,omitempty"`
 	RuleID        string    `json:"rule_id"`
-	WebhookID     string    `json:"webhook_id,omitempty"`
+	WebhookID     string    `json:"webhook_id"`
 	Market        string    `json:"market"`
 	Symbol        string    `json:"symbol"`
 	Feed          string    `json:"feed"`

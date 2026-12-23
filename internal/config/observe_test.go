@@ -6,7 +6,7 @@ import (
 )
 
 func TestObservationSymbolsWithoutStrategiesRoundTrip(t *testing.T) {
-	cfg, err := Parse([]byte("dry_run: false\nmarkets:\n  binance:\n    symbols: [BTCUSDT, ETHUSDT]\n    strategies: []\n  alpaca:\n    symbols: [QQQ]\n    strategies: []\n"))
+	cfg, err := Parse([]byte("dry_run: false\nmarkets:\n  binance:\n    symbols: [BTCUSDT, ETHUSDT]\n  alpaca:\n    symbols: [QQQ]\n"))
 	if err != nil {
 		t.Fatalf("observation-only symbols must be valid: %v", err)
 	}

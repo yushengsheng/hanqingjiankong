@@ -13,14 +13,18 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"marketwatch/internal/webpanel"
 )
 
 func TestSetupWebServerActivatesExistingLoginWithoutRestart(t *testing.T) {
 	dir := t.TempDir()
+	state := filepath.Join(dir, "state.json")
+	seedOfferCache(t, state)
 	auth := filepath.Join(dir, "auth.json")
 	setup := filepath.Join(dir, "setup.json")
 	cfg := filepath.Join(dir, "config.yaml")
-	if err := ProvisionSetup(auth, setup); err != nil {
+	if err := webpanel.ProvisionSetup(auth, setup); err != nil {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(setup)
@@ -28,7 +32,7 @@ func TestSetupWebServerActivatesExistingLoginWithoutRestart(t *testing.T) {
 	if err := json.Unmarshal(data, &token); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(cfg, []byte("dry_run: true\ndatabase: state.db\nmarkets:\n  binance:\n    symbols: []\n    strategies: []\nalerts: []\n"), 0600); err != nil {
+	if err := os.WriteFile(cfg, []byte("dry_run: true\ndatabase: state.db\nmarkets:\n  binance:\n    symbols: []\nalerts: []\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	reserved, err := net.Listen("tcp", "127.0.0.1:0")
@@ -41,7 +45,7 @@ func TestSetupWebServerActivatesExistingLoginWithoutRestart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	done := make(chan int, 1)
 	go func() {
-		done <- Run(ctx, []string{"--config", cfg, "--state-file", filepath.Join(dir, "state.json"), "--auth-file", auth, "--setup-file", setup, "--listen", listen, "--behind-proxy"}, io.Discard, logs)
+		done <- Run(ctx, []string{"--config", cfg, "--state-file", state, "--auth-file", auth, "--setup-file", setup, "--listen", listen, "--behind-proxy"}, io.Discard, logs)
 	}()
 	defer func() {
 		cancel()
@@ -58,7 +62,6 @@ func TestSetupWebServerActivatesExistingLoginWithoutRestart(t *testing.T) {
 	for !ready {
 		select {
 		case line := <-logs:
-			t.Log(line)
 			var entry struct{ Listen string }
 			_ = json.Unmarshal([]byte(line), &entry)
 			ready = entry.Listen != ""
@@ -114,6 +117,9 @@ func TestSetupWebServerActivatesExistingLoginWithoutRestart(t *testing.T) {
 	if status != 200 || len(cookies) != 1 {
 		t.Fatalf("new login=%d", status)
 	}
+	if status, data, _ := call("GET", "/api/black-friday", "", cookies[0]); status != 200 || !bytes.Contains(data, []byte("Local offer fixture")) {
+		t.Fatal("could not load saved offers after first login")
+	}
 	for _, path := range []string{"/api/settings", "/api/status", "/api/diagnostics"} {
 		if status, _, _ := call("GET", path, "", cookies[0]); status != 200 {
 			t.Errorf("authenticated route %s=%d", path, status)
@@ -125,7 +131,7 @@ func TestSetupWebServerActivatesExistingLoginWithoutRestart(t *testing.T) {
 }
 
 func TestInitSetupRefusesExistingAuthAndInvalidModes(t *testing.T) {
-	for _, kind := range []string{"existing-auth", "auth-symlink", "same-path", "init-web", "listen", "check", "once", "dry-run", "version", "empty-path"} {
+	for _, kind := range []string{"existing-auth", "auth-symlink", "same-path", "listen", "check", "once", "dry-run", "version", "empty-path"} {
 		t.Run(kind, func(t *testing.T) {
 			dir := t.TempDir()
 			auth := filepath.Join(dir, "auth.json")

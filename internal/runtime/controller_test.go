@@ -21,15 +21,22 @@ import (
 
 func testConfig(t *testing.T) config.Config {
 	t.Helper()
-	return config.Config{
+	cfg := config.Config{
 		PollInterval: time.Hour, RequestTimeout: time.Second, HistoryRetention: 24 * time.Hour,
 		Database: "state.db", DryRun: true,
-		EquitySource: "alpaca",
+		EquitySource: "binance_stocks",
 		Binance:      config.BinanceConfig{BaseURL: "https://api.binance.com", FuturesURL: "https://fapi.binance.com"},
-		Alpaca:       config.AlpacaConfig{DataURL: "https://data.alpaca.markets", TradingURL: "https://paper-api.alpaca.markets", KeyEnv: "RUNTIME_TEST_KEY", SecretEnv: "RUNTIME_TEST_SECRET", Feed: "iex"},
-		Webhook:      config.WebhookConfig{URLEnv: "RUNTIME_TEST_WEBHOOK", HeadersEnv: "RUNTIME_TEST_HEADERS", Timeout: time.Second, TTL: time.Minute, MaxAttempts: 1, RetryInterval: time.Second},
-		Rules:        []model.Rule{{ID: "btc", Market: "binance", Symbol: "BTCUSDT", Window: time.Minute, Threshold: 5, Direction: "both", Cooldown: time.Hour, ResetRatio: .8, AnchorTolerance: 2 * time.Minute, MaxPriceAge: time.Minute}},
+		Webhook:      config.WebhookConfig{Timeout: time.Second, TTL: time.Minute, MaxAttempts: 1, RetryInterval: time.Second},
+		Markets:      &config.MarketsConfig{Binance: config.MarketGroup{Symbols: []string{"BTCUSDT"}}},
 	}
+	endpoints := []config.Endpoint{{ID: "default", Name: "Test", URLEnv: "RUNTIME_TEST_WEBHOOK", HeadersEnv: "RUNTIME_TEST_HEADERS"}}
+	strategy := config.Strategy{ID: "btc", Window: time.Minute, Threshold: 5, Direction: "both", Cooldown: time.Hour, ResetRatio: .8, AnchorTolerance: 2 * time.Minute, MaxPriceAge: time.Minute}
+	alerts := []config.SymbolAlert{{Market: "binance", Symbol: "BTCUSDT", Strategies: []config.AlertStrategy{{Strategy: strategy, WebhookID: "default"}}}}
+	cfg, err := config.WithAlerts(cfg, alerts, endpoints)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
 }
 
 func newController(t *testing.T, cfg config.Config, secrets map[string]string) *Controller {
@@ -44,7 +51,7 @@ func newController(t *testing.T, cfg config.Config, secrets map[string]string) *
 
 func statusMap(t *testing.T, c *Controller) map[string]any {
 	t.Helper()
-	data, err := json.Marshal(c.Status())
+	data, err := json.Marshal(c.Status(t.Context()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +96,7 @@ func runController(t *testing.T, c *Controller) context.CancelFunc {
 func TestApplyValidatesRulesBeforeCommit(t *testing.T) {
 	cfg := testConfig(t)
 	c := newController(t, cfg, nil)
-	cfg.Rules[0].Threshold = -1
+	cfg.Alerts[0].Strategies[0].Threshold = -1
 	called := false
 	if err := c.Apply(cfg, nil, func() error { called = true; return nil }); err == nil {
 		t.Fatal("invalid rule accepted")
@@ -122,7 +129,7 @@ func TestApplyCancelsObsoletePendingOutbox(t *testing.T) {
 	cfg.Database = filepath.Join(t.TempDir(), "state.db")
 	cfg.DryRun = false
 	cfg.Webhook.AllowHTTP = true
-	c := newController(t, cfg, map[string]string{cfg.Webhook.URLEnv: "http://127.0.0.1:1"})
+	c := newController(t, cfg, map[string]string{cfg.Endpoints[0].URLEnv: "http://127.0.0.1:1"})
 	db, err := store.Open(cfg.Database)
 	if err != nil {
 		t.Fatal(err)
@@ -136,8 +143,8 @@ func TestApplyCancelsObsoletePendingOutbox(t *testing.T) {
 	if event, err := db.Evaluate(context.Background(), cfg.Rules[0], q, a, now, time.Minute, false); err != nil || event == nil {
 		t.Fatalf("seed outbox: %v %v", event, err)
 	}
-	cfg.Rules[0].Threshold = 20
-	if err := c.Apply(cfg, map[string]string{cfg.Webhook.URLEnv: "http://127.0.0.1:1"}, func() error {
+	cfg.Alerts[0].Strategies[0].Threshold = 20
+	if err := c.Apply(cfg, map[string]string{cfg.Endpoints[0].URLEnv: "http://127.0.0.1:1"}, func() error {
 		pending, err := db.Due(context.Background(), now, 20)
 		if err != nil {
 			return err
@@ -192,7 +199,7 @@ func TestDeliveryWorkerDoesNotBlockPolling(t *testing.T) {
 	cfg.PollInterval = time.Second
 	cfg.Webhook.AllowHTTP = true
 	cfg.Webhook.Timeout = 10 * time.Second
-	c := newController(t, cfg, map[string]string{cfg.Webhook.URLEnv: receiver.URL})
+	c := newController(t, cfg, map[string]string{cfg.Endpoints[0].URLEnv: receiver.URL})
 	runController(t, c)
 	select {
 	case <-sent:
@@ -264,7 +271,7 @@ func TestApplyRejectsInvalidCandidateBeforeCommit(t *testing.T) {
 	c := newController(t, cfg, nil)
 	cfg.DryRun = false
 	called := false
-	err := c.Apply(cfg, map[string]string{cfg.Webhook.URLEnv: "http://untrusted.invalid/path?secret=never-log"}, func() error { called = true; return nil })
+	err := c.Apply(cfg, map[string]string{cfg.Endpoints[0].URLEnv: "http://untrusted.invalid/path?secret=never-log"}, func() error { called = true; return nil })
 	if err == nil {
 		t.Fatal("invalid candidate accepted")
 	}

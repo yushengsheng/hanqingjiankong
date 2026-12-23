@@ -17,6 +17,86 @@ import (
 
 const equityMetadata = `{"symbols":[{"symbol":"QQQUSDT","pair":"QQQUSDT","baseAsset":"QQQ","quoteAsset":"USDT","marginAsset":"USDT","status":"TRADING","contractType":"TRADIFI_PERPETUAL","underlyingType":"EQUITY","underlyingSubType":["TradFi"]}]}`
 
+func equityCatalog(symbols ...string) string {
+	item := strings.TrimSuffix(strings.TrimPrefix(equityMetadata, `{"symbols":[`), `]}`)
+	rows := make([]string, len(symbols))
+	for i, symbol := range symbols {
+		rows[i] = strings.ReplaceAll(item, "QQQ", symbol)
+	}
+	return `{"symbols":[` + strings.Join(rows, ",") + `]}`
+}
+
+func TestBinanceEquityExactPairPrecedesAlias(t *testing.T) {
+	catalog := equityCatalog("QQQ", "QQQUSDT")
+	client := &http.Client{Transport: marketTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/fapi/v1/exchangeInfo" || r.URL.ForceQuery || r.URL.RawQuery != "" {
+			t.Fatal("unexpected metadata request")
+		}
+		return publicResponse(http.StatusOK, catalog)
+	})}
+	p := NewBinanceEquity("https://example.invalid", client)
+	for input, want := range map[string]string{"QQQ": "QQQUSDT", "QQQUSDT": "QQQUSDT", "QQQUSDTUSDT": "QQQUSDTUSDT"} {
+		if got, err := p.resolve(t.Context(), input); err != nil || got != want {
+			t.Errorf("resolve(%q) = %q, %v, want %q", input, got, err, want)
+		}
+	}
+}
+
+func TestBinanceEquityHourly(t *testing.T) {
+	now := time.Date(2026, 10, 16, 14, 23, 0, 0, time.UTC)
+	end := now.Truncate(time.Hour).UnixMilli() - 1
+	hour := time.Hour.Milliseconds()
+	bar := func(at int64, close int) string {
+		return fmt.Sprintf(`[%d,"100","110","95","%d","1",%d]`, at-hour+1, close, at)
+	}
+	body := "[" + bar(end-hour, 97) + "," + bar(end, 108) + "]"
+	lookups, downloads := 0, 0
+	client := &http.Client{Transport: marketTransport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/fapi/v1/exchangeInfo":
+			lookups++
+			catalog := strings.Replace(equityCatalog("BTC", "QQQ"), "TRADIFI_PERPETUAL", "PERPETUAL", 1)
+			return publicResponse(http.StatusOK, catalog)
+		case "/fapi/v1/klines":
+			downloads++
+			q := r.URL.Query()
+			if q.Get("symbol") != "QQQUSDT" || q.Get("interval") != "1h" || q.Get("limit") != "169" || q.Get("endTime") != fmt.Sprint(end) {
+				t.Fatal("unexpected perpetual kline query")
+			}
+			return publicResponse(http.StatusOK, body)
+		default:
+			t.Fatal("unexpected market for equity history")
+			return nil, nil
+		}
+	})}
+	api := NewBinanceEquity("https://futures.test", client)
+	for _, symbol := range []string{"BTCUSDT", "UNKNOWN"} {
+		if _, err := api.Hourly(t.Context(), symbol, now); err == nil || downloads != 0 {
+			t.Fatal("requested an unlisted or non-equity contract")
+		}
+	}
+	for _, symbol := range []string{"QQQ", "QQQUSDT"} {
+		prices, err := api.Hourly(t.Context(), symbol, now)
+		if err != nil || len(prices) != 2 || prices[0] != 97 || prices[1] != 108 {
+			t.Fatal("unexpected perpetual closing prices")
+		}
+	}
+	if lookups != 1 || downloads != 2 {
+		t.Fatal("expected cached equity metadata and independent chart requests")
+	}
+	for name, bad := range map[string]string{
+		"gap":        "[" + bar(end-2*hour, 100) + "," + bar(end, 108) + "]",
+		"open":       "[" + bar(end+hour, 100) + "]",
+		"above high": "[" + bar(end, 111) + "]",
+		"below low":  "[" + bar(end, 94) + "]",
+	} {
+		body = bad
+		if _, err := api.Hourly(t.Context(), "QQQ", now); !errors.Is(err, errResponse) {
+			t.Errorf("incorrect validation for %s", name)
+		}
+	}
+}
+
 func TestBinanceEquityLatestMetadataAliasesActualTrade(t *testing.T) {
 	metadataCalls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -44,6 +124,47 @@ func TestBinanceEquityLatestMetadataAliasesActualTrade(t *testing.T) {
 }
 
 var _ Feed = (*BinanceEquity)(nil)
+
+func TestEquityRefreshWaiterCancellation(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	client := &http.Client{Transport: marketTransport(func(r *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		return publicResponse(http.StatusOK, equityMetadata)
+	})}
+	api := NewBinanceEquity("https://example.invalid", client)
+	done := make(chan error, 1)
+	go func() {
+		_, err := api.resolve(t.Context(), "QQQ")
+		done <- err
+	}()
+	<-started
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	waiting := make(chan error, 1)
+	go func() {
+		_, err := api.resolve(ctx, "QQQ")
+		waiting <- err
+	}()
+	select {
+	case err := <-waiting:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("waiting lookup returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Error("canceled lookup blocked behind another caller's exchangeInfo request")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if pair, err := api.resolve(t.Context(), "QQQ"); err != nil || pair != "QQQUSDT" || calls.Load() != 1 {
+		t.Fatal("waiting lookup interrupted the owner's refresh")
+	}
+}
 
 func TestBinanceEquityMalformedTrades(t *testing.T) {
 	for _, body := range []string{`[]`, `{}`, `[{"p":"NaN","T":1792159202123}]`, `[{"p":"+Inf","T":1792159202123}]`, `[{"p":"0","T":1792159202123}]`, `[{"p":"-1","T":1792159202123}]`, `[{"p":"1","T":0}]`, `[{"p":"1","T":-1}]`, `[{"p":"1","T":999999999999999999}]`, `[{"p":"1"}]`, `[{"T":1792159202123}]`, `[{"p":1,"T":1792159202123}]`, `[{"p":"1","T":1792159202123},{"p":"2","T":1792159202124}]`, `[{"p":"1","T":1792159202123}] trailing`} {
@@ -164,17 +285,17 @@ func TestBinanceEquityCacheRefreshFailureNotExtended(t *testing.T) {
 	if _, err := p.Latest(context.Background(), "QQQ"); err != nil {
 		t.Fatal(err)
 	}
-	if d := time.Until(p.expires); d > 5*time.Minute || d < 4*time.Minute {
+	published := *p.published.Load()
+	if d := time.Until(published.expires); d > 5*time.Minute || d < 4*time.Minute {
 		t.Fatalf("cache ttl %s", d)
 	}
-	p.mu.Lock()
-	p.expires = time.Now().Add(-time.Second)
-	expired := p.expires
-	p.mu.Unlock()
+	published.expires = time.Now().Add(-time.Second)
+	p.published.Store(&published)
+	expired := published.expires
 	if _, err := p.Latest(context.Background(), "QQQ"); err == nil || strings.Contains(err.Error(), "PRIVATE_BODY") {
 		t.Fatalf("refresh error %v", err)
 	}
-	if !p.expires.Equal(expired) {
+	if !p.published.Load().expires.Equal(expired) {
 		t.Fatal("failure extended cache")
 	}
 	if _, err := p.Latest(context.Background(), "QQQ"); err != nil {

@@ -2,24 +2,47 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 
 	"marketwatch/internal/model"
 )
 
+// recordEvent shares Evaluate's transaction with direction state and both queues.
+func (s *Store) recordEvent(ctx context.Context, tx *sql.Tx, event model.Event, dry bool) error {
+	raw, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	payload, now := string(raw), event.CreatedAt.UnixNano()
+	_, err = tx.ExecContext(ctx, "INSERT INTO events(id,payload,created,dry_run) VALUES(?,?,?,?)",
+		event.ID, payload, now, dry)
+	if err != nil || dry {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO outbox(id,payload,status,next_at,expires) VALUES(?,?,'pending',?,?)",
+		event.ID, payload, now, event.ExpiresAt.UnixNano())
+	if err != nil || s.telegramRoute == "" {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO telegram_outbox(id,route,status,next_at,expires) VALUES(?,?,'pending',?,?)",
+		event.ID, s.telegramRoute, now, event.TelegramDeadline().UnixNano())
+	return err
+}
+
 // FenceNotifications cancels only snapshots invalidated by a deliberate change.
-// Events remain as audit history. The IM sidecar reads the same cancellation IDs.
+// Terminal deliveries and event history are left untouched.
 func (s *Store) FenceNotifications(ctx context.Context, invalidate func(model.Event) bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	// WeChat preparation-rejected events may wait beyond the original live TTL.
-	// Fence retained live audit IDs regardless of expiry; accepted consumers do
-	// not replay or rewrite their terminal status when a cancellation is added.
-	rows, err := tx.QueryContext(ctx, "SELECT id,payload FROM events WHERE dry_run=0")
+	rows, err := tx.QueryContext(ctx, `SELECT id,payload FROM events WHERE dry_run=0 AND id IN (
+		SELECT id FROM outbox WHERE status='pending'
+		UNION SELECT id FROM telegram_outbox WHERE status IN ('pending','retryable')
+	)`)
 	if err != nil {
 		return err
 	}
@@ -45,10 +68,10 @@ func (s *Store) FenceNotifications(ctx context.Context, invalidate func(model.Ev
 		return err
 	}
 	for _, id := range ids {
-		if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO notification_cancellations(event_id,reason) VALUES(?,'configuration_changed')", id); err != nil {
+		if _, err = tx.ExecContext(ctx, "UPDATE outbox SET status='cancelled',last_error='configuration changed' WHERE id=? AND status='pending'", id); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, "UPDATE outbox SET status='cancelled',last_error='configuration changed' WHERE id=? AND status='pending'", id); err != nil {
+		if _, err = tx.ExecContext(ctx, cancelTelegram+" AND id=?", id); err != nil {
 			return err
 		}
 	}

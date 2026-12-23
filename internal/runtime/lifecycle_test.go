@@ -6,9 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,7 +29,7 @@ func TestConcurrentApplySerializesCommits(t *testing.T) {
 					overlap.Store(true)
 				}
 				defer active.Add(-1)
-				_ = c.Status()
+				_ = c.Status(t.Context())
 				calls.Add(1)
 				return nil
 			}); err != nil {
@@ -93,81 +91,14 @@ func TestApplyAfterStopRejectsBeforeCommit(t *testing.T) {
 	}
 }
 
-func TestCredentialsUseExplicitOverridesIncludingEmpty(t *testing.T) {
+func TestExplicitEmptyEndpointCannotUseEnvironment(t *testing.T) {
 	cfg := testConfig(t)
-	t.Setenv(cfg.Alpaca.KeyEnv, "environment-key")
-	t.Setenv(cfg.Alpaca.SecretEnv, "environment-secret")
-	cfg.Rules[0].Market = "alpaca"
-	cfg.Rules[0].Symbol = "AAPL"
-	for _, tc := range []struct {
-		name    string
-		secrets map[string]string
-		valid   bool
-	}{
-		{"fallback", nil, true},
-		{"override", map[string]string{cfg.Alpaca.KeyEnv: "panel-key", cfg.Alpaca.SecretEnv: "panel-secret"}, true},
-		{"clear", map[string]string{cfg.Alpaca.KeyEnv: ""}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c, err := New(cfg, filepath.Join(t.TempDir(), "config.yaml"), tc.secrets, nil, nil)
-			if (err == nil) != tc.valid {
-				t.Fatalf("New error %v, valid %t", err, tc.valid)
-			}
-			if c != nil {
-				if tc.name == "clear" {
-					feeds, _ := BuildFeeds(cfg, nil, func(name string) string {
-						if v, ok := tc.secrets[name]; ok {
-							return v
-						}
-						return os.Getenv(name)
-					})
-					if _, ok := feeds["alpaca"].(missingCredentialFeed); !ok {
-						t.Fatal("explicit empty credential unexpectedly used environment fallback")
-					}
-				}
-				ctx, cancel := context.WithCancel(context.Background())
-				cancel()
-				_ = c.Run(ctx)
-			}
-		})
-	}
-	cfg.Rules[0].Market = "binance"
-	cfg.Rules[0].Symbol = "BTCUSDT"
-	c := newController(t, cfg, map[string]string{cfg.Alpaca.KeyEnv: "", cfg.Alpaca.SecretEnv: "", cfg.Webhook.URLEnv: ""})
-	data, _ := json.Marshal(c.Status())
-	for _, secret := range []string{"environment-key", "environment-secret", "panel-key", "panel-secret"} {
-		if strings.Contains(string(data), secret) {
-			t.Fatal("status leaked credential")
-		}
-	}
-}
-
-func TestAlpacaUsesPanelCredentialsWithoutChangingEnvironment(t *testing.T) {
-	cfg := testConfig(t)
-	t.Setenv(cfg.Alpaca.KeyEnv, "environment-key")
-	t.Setenv(cfg.Alpaca.SecretEnv, "environment-secret")
-	seen := make(chan [2]string, 8)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seen <- [2]string{r.Header.Get("APCA-API-KEY-ID"), r.Header.Get("APCA-API-SECRET-KEY")}
-		_ = json.NewEncoder(w).Encode(map[string]any{"is_open": false, "timestamp": time.Now().UTC()})
-	}))
-	t.Cleanup(server.Close)
-	cfg.Alpaca.DataURL = server.URL
-	cfg.Alpaca.TradingURL = server.URL
-	cfg.Rules[0].Market = "alpaca"
-	cfg.Rules[0].Symbol = "AAPL"
-	c := newController(t, cfg, map[string]string{cfg.Alpaca.KeyEnv: "panel-key", cfg.Alpaca.SecretEnv: "panel-secret"})
-	runController(t, c)
-	select {
-	case got := <-seen:
-		if got != [2]string{"panel-key", "panel-secret"} {
-			t.Fatalf("credentials %#v", got)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("no fixture request")
-	}
-	if os.Getenv(cfg.Alpaca.KeyEnv) != "environment-key" || os.Getenv(cfg.Alpaca.SecretEnv) != "environment-secret" {
-		t.Fatal("process environment mutated")
+	cfg.DryRun = false
+	name := cfg.Endpoints[0].URLEnv
+	t.Setenv(name, "https://example.invalid/receiver")
+	c := newController(t, cfg, nil)
+	if err := c.Apply(cfg, map[string]string{name: ""}, nil); err == nil {
+		t.Fatal("explicitly cleared endpoint used environment fallback")
 	}
 }
 
