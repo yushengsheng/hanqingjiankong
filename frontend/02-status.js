@@ -135,7 +135,7 @@
   }
 
   const reportRecords = new WeakMap();
-  function renderReportRows(list, records, create, ageOf) {
+  function renderReportRows(list, records, render, ageOf) {
     const rows = [...list.children];
     const expanded = new Set(rows.filter(row => row.open).map(row => row.dataset.rowKey));
     const focused = list.contains(document.activeElement) ? document.activeElement.closest('details')?.dataset.rowKey : null;
@@ -148,8 +148,10 @@
       const previous = reportRecords.get(row);
       const age = ageOf?.(record);
       if (previous && previous.revision === revision && previous.age === age && sameFlatRecord(record, previous.record)) continue;
-      const card = create(record, age);
-      reportRecords.set(card, { record, revision, age });
+      const view = { record, revision, age };
+      const card = render(view, previous?.revision === revision ? previous : null);
+      reportRecords.set(card, view);
+      if (card === row) continue;
       if (expanded.has(card.dataset.rowKey)) card.open = true;
       if (focused === card.dataset.rowKey) nextFocus = card.querySelector('summary');
       if (row) row.replaceWith(card);
@@ -186,39 +188,66 @@
       times.set(value, node);
       return node;
     }
-    renderReportRows($('#result-list'), data.last_results || [], result => {
+    function build(result, key) {
       const card = textNode('details', '', 'result-card report-row');
-      card.dataset.rowKey = JSON.stringify([result.market, result.symbol, result.rule_id, result.window, result.strategy_id]);
+      card.dataset.rowKey = key;
       const heading = textNode('summary', '', 'result-card-heading result-columns');
-      heading.append(resultHeading(result));
       const warmup = stockWarmup(result);
       const [label, kind] = warmup ? [warmup, 'neutral'] : labels[result.status] || [`未知状态（${String(result.status || '未返回')}）`, 'neutral'];
-      const status = textNode('span', label, `badge ${kind}`);
-      card.append(heading);
+      const price = textNode('span', '', 'numeric current-price');
+      const anchor = textNode('span', '', 'numeric anchor-price');
+      const delta = document.createElement('span');
+      heading.append(resultHeading(result), price, anchor, delta, textNode('span', label, `badge ${kind}`));
       const list = document.createElement('dl');
       list.className = 'result-values';
-      const change = resultChange(result);
-      const values = [
-        [stockQuote(result) ? '买卖报价中间价' : '当前价格', stockQuote(result) ? stockAmount(result.price) : displayNumber(result.price, quoteCurrency(result))], ['参考价格', stockQuote(result) ? stockAmount(result.anchor_price) : displayNumber(result.anchor_price, quoteCurrency(result))], ['窗口涨跌幅', displayNumber(change, '%')],
-        [stockQuote(result) ? '报价时间' : '成交时间', stamp(result.quote_time)], ['参考时间', stamp(result.anchor_time)], ['数据源', typeof result.feed === 'string' ? result.feed : '—'],
-        ...(stockQuote(result) ? [['买价', stockAmount(result.bid)], ['卖价', stockAmount(result.ask)], ['市场阶段', stockPhase(result)], ['交易状态', typeof result.trading_status === 'string' && result.trading_status ? result.trading_status : '未知']] : [])
-      ];
-      const delta = textNode('span', '', 'numeric');
-      setMove(delta, change);
-      delta.classList.add('numeric');
-      heading.append(textNode('span', values[0][1], 'numeric current-price'),
-        textNode('span', values[1][1], 'numeric anchor-price'), delta, status);
-      for (const [name, value] of values) {
+      function field(name) {
         const pair = document.createElement('div');
-        const detail = document.createElement('dd');
-        detail.append(value);
-        pair.append(textNode('dt', name), detail);
+        const value = document.createElement('dd');
+        pair.append(textNode('dt', name), value);
         list.append(pair);
+        return value;
       }
-      card.append(list);
+      const stock = stockQuote(result);
+      const fields = {
+        card, price, anchor, delta,
+        current: field(stock ? '买卖报价中间价' : '当前价格'), reference: field('参考价格'), change: field('窗口涨跌幅'),
+        quoteTime: field(stock ? '报价时间' : '成交时间'), anchorTime: field('参考时间')
+      };
+      field('数据源').textContent = typeof result.feed === 'string' ? result.feed : '—';
+      if (stock) Object.assign(fields, { bid: field('买价'), ask: field('卖价'), phase: field('市场阶段'), trading: field('交易状态') });
+      card.append(heading, list);
       if (typeof result.detail === 'string' && result.detail) card.append(textNode('p', details[result.detail] || result.detail, 'result-detail'));
       if (typeof result.event_id === 'string' && result.event_id) card.append(textNode('p', `事件 ID：${result.event_id}（不代表已送达）`, 'field-hint mono'));
-      return card;
+      return fields;
+    }
+
+    renderReportRows($('#result-list'), data.last_results || [], (view, previous) => {
+      const result = view.record;
+      const key = JSON.stringify([result.market, result.symbol, result.rule_id, result.window, result.strategy_id]);
+      let old = previous?.record;
+      // Quote updates do not invalidate the title, disclosure state or status messages.
+      if (old && (previous.fields.card.dataset.rowKey !== key || old.feed !== result.feed ||
+          old.status !== result.status || old.detail !== result.detail || old.event_id !== result.event_id)) old = null;
+      const fields = old ? previous.fields : build(result, key);
+      view.fields = fields;
+      const amount = value => stockQuote(result) ? stockAmount(value) : displayNumber(value, quoteCurrency(result));
+      if (!old || !Object.is(old.price, result.price)) fields.price.textContent = fields.current.textContent = amount(result.price);
+      if (!old || !Object.is(old.anchor_price, result.anchor_price)) fields.anchor.textContent = fields.reference.textContent = amount(result.anchor_price);
+      const change = resultChange(result);
+      if (!old || !Object.is(resultChange(old), change)) {
+        setMove(fields.delta, change);
+        fields.delta.classList.add('numeric');
+        fields.change.textContent = displayNumber(change, '%');
+      }
+      if (!old || old.quote_time !== result.quote_time) fields.quoteTime.replaceChildren(stamp(result.quote_time));
+      if (!old || old.anchor_time !== result.anchor_time) fields.anchorTime.replaceChildren(stamp(result.anchor_time));
+      if (stockQuote(result)) {
+        if (!old || old.bid !== result.bid) fields.bid.textContent = stockAmount(result.bid);
+        if (!old || old.ask !== result.ask) fields.ask.textContent = stockAmount(result.ask);
+        if (!old || old.phase !== result.phase) fields.phase.textContent = stockPhase(result);
+        if (!old || old.trading_status !== result.trading_status) fields.trading.textContent = typeof result.trading_status === 'string' && result.trading_status ? result.trading_status : '未知';
+      }
+      return fields.card;
     });
     $('#results-empty').hidden = $('#result-list').children.length > 0;
     $('#results-empty').textContent = '服务器尚无监控结果。请等待监控完成第一轮采集。';
@@ -298,7 +327,7 @@
 
     emptyEl.hidden = true;
     const states = { not_queued: '未入队', pending: '待发送', accepted: '已接受', failed: '发送失败', cancelled: '已取消', expired: '已过期' };
-    renderReportRows(listEl, filtered, (e, ago) => {
+    renderReportRows(listEl, filtered, ({ record: e, age: ago }) => {
       const card = document.createElement('details');
       card.dataset.rowKey = e.event_id || JSON.stringify([e.market, e.symbol, e.created_at, e.window]);
       const isDown = e.direction === 'down' || (typeof e.change_percent === 'number' && e.change_percent < 0);

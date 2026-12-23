@@ -116,7 +116,7 @@ test('report updates retain unchanged nodes and refresh the affected price, deli
   next.last_results[0].price = 321;
   renderStatus(next, true);
   assert.equal(page.$('#result-list > details:last-child'), stable);
-  assert.notEqual(page.$('#result-list :first-child'), result);
+  assert.equal(page.$('#result-list :first-child'), result);
   assert.match(page.$('#result-list .current-price').textContent, /321/);
   await openHistory(page);
   const card = page.$('#alert-history-list > details');
@@ -131,6 +131,49 @@ test('report updates retain unchanged nodes and refresh the affected price, deli
   page.w.Date.now = () => Date.parse(delivery.recent_events[0].created_at) + 120000;
   renderStatus(structuredClone(delivery), true);
   assert.match(page.$('#alert-history-list .history-time-group').textContent, /2 分钟前/);
+  page.check();
+});
+
+test('changing stock quotes refreshes both views without replacing the focused disclosure', async t => {
+  const page = await boot(); t.after(page.close);
+  await openStatus(page);
+  const { renderStatus } = page.w.__renderBench;
+  const stock = { ...page.fixture.status.last_results[0], feed: 'binance-stock-midpoint',
+    market: 'alpaca', symbol: 'SYN', price: 12, anchor_price: 11, bid: 11, ask: 13, phase: 'PRE', trading_status: 'FIRST' };
+  const apply = record => renderStatus({ ...page.fixture.status, last_results: [record] }, true);
+  apply(stock);
+  const row = () => page.$('#result-list > details');
+  const summary = row().querySelector('summary');
+  summary.click();
+  summary.focus();
+  const newer = { ...stock, price: 10, anchor_price: 20, change_percent: -50,
+    bid: 9, ask: 11, phase: 'O', trading_status: 'SECOND',
+    quote_time: '2026-12-22T18:00:00.123456Z', anchor_time: '2026-12-22T17:59:00Z' };
+  apply(newer);
+  assert.equal(row().querySelector('summary'), summary);
+  assert.equal(page.w.document.activeElement, summary);
+  assert.equal(row().open, true);
+  assert.equal(summary.querySelector('.current-price').textContent, '10 USD');
+  assert.equal(summary.querySelector('.anchor-price').textContent, '20 USD');
+  assert.equal(summary.querySelector('.negative').textContent, '▼50.00%');
+  const values = () => Object.fromEntries([...row().querySelectorAll('dl > div')].map(pair => [pair.firstElementChild.textContent, pair.lastElementChild.textContent]));
+  assert.deepEqual(values(), {
+    买卖报价中间价: '10 USD', 参考价格: '20 USD', 窗口涨跌幅: '-50%',
+    报价时间: '2026-12-23 02:00:00.123456 北京时间', 参考时间: '2026-12-23 01:59:00 北京时间',
+    数据源: 'binance-stock-midpoint', 买价: '9 USD', 卖价: '11 USD', 市场阶段: '盘中', 交易状态: 'SECOND'
+  });
+  apply({ ...newer, quote_time: null, price: 20, change_percent: undefined });
+  assert.equal(values().窗口涨跌幅, '0%');
+  assert.equal(values().报价时间, '—');
+  assert.equal(summary.querySelector('.negative'), null);
+  apply({ ...newer, feed: 'binance-equity-perp-last', status: 'triggered', detail: 'detail updated', event_id: 'event-updated' });
+  assert.equal(values().买价, undefined);
+  assert.equal(values().当前价格, '10 USDT');
+  assert.match(row().textContent, /达到阈值/);
+  assert.match(row().textContent, /detail updated/);
+  assert.match(row().textContent, /event-updated/);
+  assert.equal(row().open, true);
+  assert.equal(page.w.document.activeElement, row().querySelector('summary'));
   page.check();
 });
 
