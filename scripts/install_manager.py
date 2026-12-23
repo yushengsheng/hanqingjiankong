@@ -9,6 +9,7 @@ from contextlib import contextmanager
 import fcntl
 import gzip
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -195,24 +196,42 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def download(url, target, limit):
+def download(url, target, limit, *, expected_size=None):
     parsed = urllib.parse.urlsplit(url)
     require(parsed.scheme == 'https' and parsed.hostname in ('github.com', 'api.github.com', 'api.ipify.org'), '禁止自定义下载源')
     # Explicit no cookie jar, no .netrc, no user proxy environment.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), SafeRedirect())
     request = urllib.request.Request(url, headers={'User-Agent': 'market-watch-installer/0.10.0', 'Accept': 'application/json' if parsed.hostname == 'api.github.com' else '*/*'})
-    try:
-        with opener.open(request, timeout=30) as response, Path(target).open('xb') as output:
-            size = 0
-            while True:
-                block = response.read(128 * 1024)
-                if not block:
-                    break
-                size += len(block)
-                require(size <= limit, '下载内容超过大小限制')
-                output.write(block)
-    except (OSError, urllib.error.URLError) as exc:
-        raise InstallError('HTTPS下载失败：' + url.split('?')[0]) from exc
+    if expected_size is not None:
+        require(type(expected_size) is int and 0 < expected_size <= limit, '发行文件大小无效')
+    attempts = 3 if parsed.hostname in ('github.com', 'api.github.com') else 1
+    for attempt in range(attempts):
+        try:
+            with opener.open(request, timeout=30) as response, tempfile.NamedTemporaryFile(dir=Path(target).parent) as out:
+                # Bounded HTTPResponse.read(n) can return EOF without raising IncompleteRead.
+                length = response.length
+                if length is not None:
+                    require(length <= limit, '下载内容超过大小限制')
+                    require(expected_size is None or length == expected_size, '响应长度与发行文件大小不符')
+                else:
+                    length = expected_size
+                while block := response.read(128 * 1024):
+                    require(out.tell() + len(block) <= limit, '下载内容超过大小限制')
+                    out.write(block)
+                if length is not None and out.tell() < length:
+                    raise http.client.IncompleteRead(b'', length - out.tell())
+                require(length is None or out.tell() == length, '下载内容长度无效')
+                out.flush()
+                os.link(out.name, target)  # Publish only complete downloads, never overwrite.
+                return
+        except (OSError, http.client.HTTPException) as exc:
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            transient = isinstance(cause, (ConnectionError, socket.timeout, TimeoutError, http.client.IncompleteRead, ssl.SSLEOFError))
+            if not transient or attempt + 1 == attempts:
+                raise InstallError('HTTPS下载失败：' + url.split('?')[0]) from exc
+            time.sleep(2 ** attempt)
 
 
 def fetch_release(directory, arch, version=None):
@@ -234,14 +253,15 @@ def fetch_release(directory, arch, version=None):
             if name in (asset, 'SHA256SUMS'):
                 expected = f'https://github.com/{REPO}/releases/download/{tag}/{name}'
                 require(name not in urls and item.get('browser_download_url') == expected, '资产URL不属于固定仓库/标签')
-                urls[name] = expected
+                urls[name] = (expected, item.get('size'))
         require(set(urls) == {asset, 'SHA256SUMS'}, '发布缺少发行包或SHA256SUMS')
     except (KeyError, ValueError, TypeError, AttributeError) as exc:
         raise InstallError('GitHub发行元数据无效') from exc
     checksum = Path(directory) / 'SHA256SUMS'
     archive = Path(directory) / asset
-    download(urls['SHA256SUMS'], checksum, 64 * 1024)
-    download(urls[asset], archive, MAX_ARCHIVE)
+    for path, limit in ((checksum, 64 * 1024), (archive, MAX_ARCHIVE)):
+        url, size = urls[path.name]
+        download(url, path, limit, expected_size=size)
     verify_checksums(archive, checksum.read_text(), asset)
     candidate = Path(directory) / 'candidate'
     manifest = extract_release(archive, candidate, tag, arch)
@@ -306,7 +326,10 @@ class Manager:
         marker_path = self.p(ETC + '/install.json')
         self.safe(marker_path)
         try:
-            require(marker_path.is_file() and marker_path.stat().st_size < 16384 and stat.S_IMODE(marker_path.stat().st_mode) == 0o600, '安装标记缺少或权限不为600')
+            st = marker_path.stat()
+            require(stat.S_ISREG(st.st_mode), '安装标记不是普通文件，已拒绝操作')
+            require(st.st_size < 16384, '安装标记文件过大，已拒绝操作')
+            require(stat.S_IMODE(st.st_mode) == 0o600, '安装标记权限异常，应为 600。请先核实文件归属')
             marker = json.loads(marker_path.read_text())
             require(set(marker) == MARKER_KEYS and type(marker['schema']) is int and marker['schema'] == 1
                     and marker['owner'] == OWNER and marker['repo'] == REPO, '不是本安装器的安装标记')
@@ -327,8 +350,17 @@ class Manager:
                 roots = (CERT_CONFIG + '/live/',) if cert['managed'] else ('/etc/letsencrypt/live/', '/etc/linux-server-manager/letsencrypt/live/')
                 require(any(value.startswith(prefix) for prefix in roots), '证书路径不属于允许的lineage')
             return marker
+        except FileNotFoundError as exc:
+            raise InstallError('未找到一键安装记录（/etc/market-watch/install.json）。源码或手动部署请按原方式管理。'
+                               '若曾使用 install.sh，请核对备份，勿手工创建标记。') from exc
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise InstallError('安装标记损坏；拒绝猜测或删除目录') from exc
+
+    def installed_marker(self):
+        marker = self.read_marker()
+        require(marker['status'] == 'installed', '已卸载，保留的配置和数据需人工核对后恢复，不会自动覆盖')
+        self.verify_layout(marker)
+        return marker
 
     def write_marker(self, marker):
         atomic_write(self.p(ETC + '/install.json'), json.dumps(marker, indent=2) + '\n')
@@ -608,18 +640,21 @@ class Manager:
         shutil.copytree(candidate, destination, copy_function=shutil.copy2)
         return destination
 
-    def install(self, candidate, version, manifest, public_port, host=None):
-        if self.p(ETC + '/install.json').exists() or self.p(ETC + '/install.json').is_symlink():
-            marker = self.read_marker()
-            raise InstallError('已有安装（' + marker['status'] + '）；请使用 update.sh，不覆盖端口或认证')
-        host = validate_host(host) if host else self.discover_host()
-        public_port = validate_port(public_port)
-        self.release_matches(candidate, version, manifest)
-        self.ensure_public_port(public_port)
+    def check_new_install(self):
+        if self.p(ETC).exists():
+            self.installed_marker()
+            raise InstallError('已有一键安装，请使用 update.sh，不覆盖端口或认证')
         for name in (BASE, ETC, VAR, PROXY, ACME_PROXY, '/etc/systemd/system/' + UNIT,
                      '/etc/systemd/system/' + RENEW_SERVICE, '/etc/systemd/system/' + RENEW_TIMER):
             self.safe(self.p(name))
             require(not self.p(name).exists(), '项目路径已有未知内容；拒绝接管：' + name)
+
+    def install(self, candidate, version, manifest, public_port, host=None):
+        self.check_new_install()
+        host = validate_host(host) if host else self.discover_host()
+        public_port = validate_port(public_port)
+        self.release_matches(candidate, version, manifest)
+        self.ensure_public_port(public_port)
         marker = {'schema': 1, 'owner': OWNER, 'repo': REPO, 'id': str(uuid.uuid4()),
             'host': host, 'public_port': public_port, 'internal_port': self.select_backend(public_port),
             'version': validate_version(version), 'binary_sha256': manifest['files']['bin/market-watch'],
@@ -732,9 +767,7 @@ class Manager:
         return backup
 
     def upgrade(self, candidate, version, manifest):
-        marker = self.read_marker()
-        require(marker['status'] == 'installed', '已卸载；请先备份数据后人工恢复，不会自动覆盖保留数据')
-        self.verify_layout(marker)
+        marker = self.installed_marker()
         validate_version(version)
         if version == marker['version']:
             print('已是 ' + version + '；端口/认证/数据未改变')
@@ -909,16 +942,13 @@ def main(argv=None):
             if args.action == 'uninstall':
                 manager.uninstall(args.purge)
             elif args.action == 'setup-url':
-                marker = manager.read_marker()
-                require(marker['status'] == 'installed', '项目已卸载')
-                manager.verify_layout(marker)
-                manager.show_setup(marker)
+                manager.show_setup(manager.installed_marker())
             else:
                 # Reject unknown layout before making network requests.
                 if args.action == 'upgrade':
-                    manager.verify_layout(manager.read_marker())
+                    manager.installed_marker()
                 else:
-                    require(not manager.p(ETC).exists(), '已有配置目录；请使用update.sh，不覆盖持久数据')
+                    manager.check_new_install()
                 with tempfile.TemporaryDirectory(prefix='market-watch-release-', dir='/var/tmp') as directory:
                     os.chmod(directory, 0o755)  # Unprivileged binary validation needs traversal.
                     version, candidate, manifest = fetch_release(directory, arch, args.version)

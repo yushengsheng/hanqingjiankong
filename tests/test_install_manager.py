@@ -77,6 +77,72 @@ class InstallerSafetyTests(unittest.TestCase):
                 m.fetch_release(directory, 'amd64')
             self.assertEqual(mocked.call_args.args[0], 'https://api.github.com/repos/' + m.REPO + '/releases/latest')
 
+    @staticmethod
+    def wire_response(body, length=None):
+        header = b'' if length is None else b'Content-Length: %d\r\n' % length
+        sock = MagicMock()
+        sock.makefile.return_value = io.BytesIO(b'HTTP/1.1 200 OK\r\n' + header + b'\r\n' + body)
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        return response
+
+    def test_release_transport_restarts_partial_files_without_retrying_checksum_failure(self):
+        tag = 'v0.10.0'
+        base = f'https://github.com/{m.REPO}/releases/'
+        asset = f'market-watch-{tag}-linux-amd64.tar.gz'
+        sums = ('0' * 64 + '  ' + asset + '\n').encode()
+        metadata = json.dumps({'tag_name': tag, 'html_url': base + 'tag/' + tag,
+            'assets': [{'name': name, 'size': size, 'browser_download_url': base + 'download/' + tag + '/' + name}
+                       for name, size in [('SHA256SUMS', len(sums)), (asset, 6)]]}).encode()
+        wire = self.wire_response
+        with tempfile.TemporaryDirectory() as directory, patch.object(m.time, 'sleep') as sleep, \
+                patch.object(m.urllib.request, 'build_opener') as opener, patch.object(m, 'extract_release') as extract:
+            fetch = opener.return_value.open
+            fetch.side_effect = [
+                wire(metadata[:8], len(metadata)), wire(metadata, len(metadata)),
+                m.urllib.error.URLError(http.client.RemoteDisconnected()), wire(sums, len(sums)),
+                wire(b'cut'), wire(b'actual'),
+            ]
+            with self.assertRaisesRegex(m.InstallError, 'SHA256校验失败'):
+                m.fetch_release(directory, 'amd64')
+            self.assertEqual(fetch.call_count, 6)
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 1, 1])
+            self.assertEqual((Path(directory) / asset).read_bytes(), b'actual')
+            extract.assert_not_called()
+
+    def test_retries_are_bounded_and_only_for_transient_release_requests(self):
+        url = 'https://api.github.com/repos/' + m.REPO + '/releases/latest'
+        for address, failure, count in [
+            (url, TimeoutError(), 3),
+            (url, m.urllib.error.URLError(m.ssl.SSLCertVerificationError()), 1),
+            (url, m.urllib.error.HTTPError(url, 403, 'Forbidden', {}, io.BytesIO()), 1),
+            (url, http.client.IncompleteRead(b''), 3),
+            ('https://api.ipify.org', ConnectionResetError(), 1),
+        ]:
+            with self.subTest(failure=type(failure)), tempfile.TemporaryDirectory() as directory, \
+                    patch.object(m.time, 'sleep') as sleep, patch.object(m.urllib.request, 'build_opener') as opener:
+                opener.return_value.open.side_effect = failure
+                with self.assertRaises(m.InstallError):
+                    m.download(address, Path(directory) / 'target', 16)
+                self.assertEqual(opener.return_value.open.call_count, count)
+                self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2][:count - 1])
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_download_rejects_oversize_and_preserves_existing_files(self):
+        url = 'https://api.github.com/repos/' + m.REPO + '/releases/latest'
+        with tempfile.TemporaryDirectory() as directory, patch.object(m.time, 'sleep') as sleep, \
+                patch.object(m.urllib.request, 'build_opener') as opener:
+            dst = Path(directory) / 'target'
+            dst.write_bytes(b'original')
+            opener.return_value.open.side_effect = [self.wire_response(b'oversize'), self.wire_response(b'ok')]
+            with self.assertRaisesRegex(m.InstallError, '大小限制'):
+                m.download(url, dst, 3)
+            with self.assertRaises(m.InstallError):
+                m.download(url, dst, 3)
+            sleep.assert_not_called()
+            self.assertEqual(dst.read_bytes(), b'original')
+            self.assertEqual(list(Path(directory).iterdir()), [dst])
+
     def test_latest_rejects_unknown_repo_and_non_semver_before_asset_download(self):
         for tag, repo in (('v0.9.0;id', m.REPO), ('v0.9.0-rc1', m.REPO), ('v0.9.0', 'attacker/repo')):
             with self.subTest(tag=tag, repo=repo), tempfile.TemporaryDirectory() as directory:
@@ -257,6 +323,42 @@ class InstallerLifecycleTests(unittest.TestCase):
                     path.chmod(0o755)
                 else:
                     path.chmod(path.stat().st_mode & ~0o022)
+
+    def test_missing_marker_never_suggests_unsafe_adoption_or_runs_commands(self):
+        path = self.manager.p(m.ETC + '/install.json')
+        path.unlink()
+        for args in (['install', '8443'], ['upgrade'], ['uninstall'], ['setup-url']):
+            with self.subTest(args=args), patch.object(m, 'preflight', return_value='amd64'), \
+                    patch.object(m, 'installation_lock'), patch.object(m.os, 'umask'), \
+                    patch.object(m, 'Manager', return_value=self.manager), patch.object(m, 'fetch_release') as fetch, \
+                    patch.object(m.sys, 'stderr', new_callable=io.StringIO) as output:
+                self.assertEqual(m.main(args), 1)
+                fetch.assert_not_called()
+                self.assertIn('未找到一键安装记录', output.getvalue())
+                self.assertIn('源码或手动部署', output.getvalue())
+                self.assertNotIn('权限', output.getvalue())
+                self.assertFalse(path.exists())
+        self.assertEqual(self.runner.calls, [])
+
+    def test_marker_errors_distinguish_mode_size_type_and_retained_data(self):
+        path = self.manager.p(m.ETC + '/install.json')
+        path.chmod(0o644)
+        with self.assertRaisesRegex(m.InstallError, '权限.*600'):
+            self.manager.uninstall()
+        self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+        path.chmod(0o600)
+        path.write_bytes(b'x' * 16384)
+        with self.assertRaisesRegex(m.InstallError, '文件过大'):
+            self.manager.upgrade(self.candidate, 'v0.9.1', self.manifest)
+        path.unlink()
+        path.mkdir()
+        with self.assertRaisesRegex(m.InstallError, '不是普通文件'):
+            self.manager.read_marker()
+        path.rmdir()
+        self.manager.write_marker(dict(self.marker, status='uninstalled'))
+        with self.assertRaisesRegex(m.InstallError, '已卸载'), patch.object(self.manager, 'verify_layout', side_effect=AssertionError):
+            self.manager.check_new_install()
+        self.assertEqual(self.runner.calls, [])
 
     def test_successful_upgrade_keeps_ports_auth_config_and_backs_up_wal(self):
         config, auth = self.config.read_bytes(), self.auth.read_bytes()
