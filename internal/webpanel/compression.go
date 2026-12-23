@@ -11,6 +11,22 @@ import (
 	"sync"
 )
 
+// Public snapshots are immutable between publications. Encode each requested
+// representation once, without holding a data-source lock during network writes.
+type snapshotResponse func(http.ResponseWriter, *http.Request)
+
+func cachedJSON(value any) snapshotResponse {
+	plain := sync.OnceValue(func() statusBody { return encodeStatus(value, false) })
+	gzip := sync.OnceValue(func() statusBody { return encodeStatus(value, true) })
+	return func(w http.ResponseWriter, r *http.Request) {
+		if wantsGzip(r) {
+			gzip().write(w)
+		} else {
+			plain().write(w)
+		}
+	}
+}
+
 // Compression is limited to detached status and public market/offer data.
 // Sessions, settings, diagnostics, writes and errors stay uncompressed.
 func replyStatus(w http.ResponseWriter, r *http.Request, value any) {

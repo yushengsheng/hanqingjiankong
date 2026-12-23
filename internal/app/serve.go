@@ -63,7 +63,7 @@ func serveWeb(ctx context.Context, cfg config.Config, secrets map[string]string,
 				return controller.Apply(next, values, commit)
 			},
 			Status:      func(ctx context.Context) any { return controller.Status(ctx) },
-			BlackFriday: offers.Snapshot,
+			BlackFriday: offers.Published,
 			Diagnostics: newDiagnosticsReader(configPath),
 			StockMarket: func(ctx context.Context, symbol string, now time.Time) ([]provider.StockBar, []provider.StockBar, model.StockSession) {
 				// Keep the public reference reads out of the monitoring loop.

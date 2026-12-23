@@ -25,7 +25,7 @@ func (m *countedMarket) MarshalJSON() ([]byte, error) {
 
 func TestCachedMarketEncodesOncePerVariant(t *testing.T) {
 	var source countedMarket
-	reply := cachedMarket(&source)
+	reply := cachedJSON(&source)
 	for i, coding := range []string{"gzip", "gzip;q=0", "gzip"} {
 		req := httptest.NewRequest(http.MethodGet, boardURL, nil)
 		req.Header.Set("Accept-Encoding", coding)
@@ -48,7 +48,7 @@ func TestCachedMarketEncodesOncePerVariant(t *testing.T) {
 	}
 }
 
-func checkMarketSnapshot(t *testing.T, reply marketResponse, snapshot any) {
+func checkMarketSnapshot(t *testing.T, reply snapshotResponse, snapshot any) {
 	t.Helper()
 	want, err := json.Marshal(snapshot)
 	if err != nil {

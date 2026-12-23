@@ -30,7 +30,7 @@ type Options struct {
 	Secrets     map[string]string
 	Apply       func(config.Config, map[string]string, func() error) error
 	Status      func(context.Context) any
-	BlackFriday func() blackfriday.Snapshot
+	BlackFriday func() *blackfriday.Snapshot
 	StockChart  func(context.Context, config.Config, string, time.Time) ([]model.Quote, error)
 	StockMarket func(context.Context, string, time.Time) (daily, intraday []provider.StockBar, session model.StockSession)
 	// Diagnostics receives the current successfully applied configuration, never startup state.
@@ -49,6 +49,7 @@ type Panel struct {
 	mu               sync.Mutex
 	board            marketBoard
 	meta             marketMetaCache
+	offers           offerResponses
 	opt              Options
 	sessions         map[[32]byte]session
 	rates            map[string]rateEntry
@@ -225,7 +226,7 @@ func (p *Panel) readAPI(w http.ResponseWriter, r *http.Request, cfg config.Confi
 			reject(w, http.StatusServiceUnavailable, "优惠数据暂不可用")
 			return
 		}
-		replyStatus(w, r, p.opt.BlackFriday())
+		p.offers.response(p.opt.BlackFriday())(w, r)
 	case "/api/markets":
 		p.markets(w, r, base, timeout)
 	case "/api/market-history":

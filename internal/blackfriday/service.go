@@ -41,7 +41,7 @@ type Service struct {
 	mu           sync.Mutex
 	state        history
 	refreshing   bool
-	view         Snapshot
+	view         *Snapshot
 	built, until time.Time
 }
 
@@ -153,14 +153,18 @@ func (s *Service) refresh(ctx context.Context, now time.Time) {
 		return
 	}
 	s.refreshing = true
-	s.view = Snapshot{}
-	s.until = time.Time{}
+	s.view = nil
 	old := s.state
 	if old.Checked.IsZero() {
 		s.state.Results = make(map[string]result)
 	}
 	s.mu.Unlock()
-	defer func() { s.mu.Lock(); s.refreshing = false; s.mu.Unlock() }()
+	defer func() {
+		s.mu.Lock()
+		s.refreshing = false
+		s.view = nil
+		s.mu.Unlock()
+	}()
 
 	feeds := s.feeds(now)
 	// This is a separate, bounded worker pool. Market and notification workers
@@ -194,6 +198,7 @@ func (s *Service) refresh(ctx context.Context, now time.Time) {
 					// the lock through any network or disk access.
 					s.mu.Lock()
 					s.state.Results[f.name] = r
+					s.view = nil
 					s.mu.Unlock()
 				}
 			}
@@ -213,25 +218,30 @@ func (s *Service) refresh(ctx context.Context, now time.Time) {
 	}
 	s.mu.Lock()
 	s.state = state
+	s.view = nil
 	s.mu.Unlock()
 }
 
-func (s *Service) Snapshot() Snapshot { return s.snapshot(time.Now().In(beijing)) }
+// Published returns a shared, read-only snapshot. Its identity changes whenever
+// the published content can change, including partial results and time boundaries.
+func (s *Service) Published() *Snapshot { return s.published(time.Now()) }
 
-func (s *Service) snapshot(now time.Time) Snapshot {
+func (s *Service) published(now time.Time) *Snapshot {
+	// Expiry follows wall time, including a clock adjustment backwards.
+	now = now.In(beijing)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// The first collection publishes partial results, so never reuse a view
-	// while a refresh is in progress.
-	if s.refreshing {
-		view, _ := s.buildView(now)
-		return view
+	if s.view == nil || now.Before(s.built) || !now.Before(s.until) {
+		view, until := s.buildView(now)
+		s.view, s.built, s.until = &view, now, until
 	}
-	if now.Before(s.built) || !now.Before(s.until) {
-		s.view, s.until = s.buildView(now)
-		s.built = now
-	}
-	view := s.view
+	return s.view
+}
+
+func (s *Service) Snapshot() Snapshot { return s.snapshot(time.Now()) }
+
+func (s *Service) snapshot(now time.Time) Snapshot {
+	view := *s.published(now)
 	view.Items = slices.Clone(view.Items)
 	view.Sources = slices.Clone(view.Sources)
 	return view
@@ -239,7 +249,6 @@ func (s *Service) snapshot(now time.Time) Snapshot {
 
 func (s *Service) buildView(now time.Time) (Snapshot, time.Time) {
 	// Seasonal sources can change at midnight even with an unchanged file.
-	now = now.In(beijing)
 	until := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, beijing)
 	expireAt := func(t time.Time) {
 		if t.After(now) && t.Before(until) {

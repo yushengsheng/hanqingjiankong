@@ -27,7 +27,7 @@ type marketMetaSnapshot struct {
 	UpdatedAt time.Time        `json:"updated_at"`
 	Items     []marketMetaItem `json:"items"`
 	Stale     bool             `json:"stale"`
-	reply     marketResponse
+	reply     snapshotResponse
 }
 
 type marketMetaCache struct {
@@ -116,7 +116,7 @@ func (c *marketMetaCache) get(ctx context.Context, client *http.Client) marketMe
 		return marketMetaSnapshot{}
 	}
 	if c.data.reply == nil {
-		c.data.reply = cachedMarket(c.data)
+		c.data.reply = cachedJSON(c.data)
 	}
 	return c.data
 }

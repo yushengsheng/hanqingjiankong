@@ -11,28 +11,12 @@ import (
 	"marketwatch/internal/refresh"
 )
 
-// Both public lists are immutable between refreshes. Retain only the encodings
-// actually requested, with a fresh pair on every publication (including stale).
-type marketResponse func(http.ResponseWriter, *http.Request)
-
-func cachedMarket(value any) marketResponse {
-	plain := sync.OnceValue(func() statusBody { return encodeStatus(value, false) })
-	gzip := sync.OnceValue(func() statusBody { return encodeStatus(value, true) })
-	return func(w http.ResponseWriter, r *http.Request) {
-		if wantsGzip(r) {
-			gzip().write(w)
-		} else {
-			plain().write(w)
-		}
-	}
-}
-
 type marketSnapshot struct {
 	Market    string                `json:"market"`
 	UpdatedAt time.Time             `json:"updated_at"`
 	Items     []provider.SpotTicker `json:"items"`
 	Stale     bool                  `json:"stale"`
-	reply     marketResponse
+	reply     snapshotResponse
 }
 
 // Only board refreshes wait for this lock. An immutable published snapshot
@@ -55,7 +39,7 @@ func (b *marketBoard) current() *marketSnapshot {
 }
 
 func (b *marketBoard) publish(snapshot *marketSnapshot) {
-	snapshot.reply = cachedMarket(snapshot)
+	snapshot.reply = cachedJSON(snapshot)
 	b.snapshot.Store(snapshot)
 }
 

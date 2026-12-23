@@ -15,7 +15,7 @@ func BenchmarkOffersResponse(b *testing.B) {
 	for i := range 240 {
 		view.Items = append(view.Items, blackfriday.Deal{Cat: "AI 编程", Name: fmt.Sprintf("AI 开发工具 %d", i), Brand: fmt.Sprintf("品牌 %d", i%60), Price: "首年半价", URL: fmt.Sprintf("https://example.org/plans/%d", i), Kind: "限时优惠", Note: "仅限新用户"})
 	}
-	p.opt.BlackFriday = func() blackfriday.Snapshot { return view }
+	p.opt.BlackFriday = func() *blackfriday.Snapshot { return &view }
 	req := httptest.NewRequest("GET", "/api/black-friday", nil)
 	req.Header.Set("Accept-Encoding", "gzip")
 	b.ReportAllocs()
